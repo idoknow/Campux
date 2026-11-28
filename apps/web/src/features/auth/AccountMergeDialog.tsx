@@ -74,13 +74,9 @@ export function AccountMergeDialog({
       // 掩码邮箱不能直接填进输入框（会提交错地址），让机主自己填完整地址；
       // 掩码只用于确认「这个旧号绑的是我认识的那个邮箱」。
       setEmail("");
-      // 旧账号没绑邮箱：预览能查到但后续必然无法验证归属，
-      // 不让用户白填一个邮箱去撞 MERGE_PROOF_UNAVAILABLE，直接给出管理员指引。
-      if (!data.preview.oldEmailMasked) {
-        setHint("旧账号没有绑定邮箱，无法通过邮箱验证码确认归属，自助合并不可用，请联系墙管理员处理。");
-      } else {
-        setHint("");
-      }
+      // 旧账号没绑邮箱时的「请联系管理员」提示由 JSX 里跟随预览卡片的 amber 块展示，
+      // 这里只需清掉上一次查询可能残留的 hint（如 OLD_NOT_FOUND 的指引），避免双份文案。
+      setHint("");
       // 注意措辞：合并后保留的是**当前**账号（QQ 不变），旧账号被停用。
       if (data.preview.oldQqUin !== currentQqUin) {
         setMessage(
@@ -185,29 +181,39 @@ export function AccountMergeDialog({
                 {preview.oldEmailMasked ? <p>绑定邮箱：{preview.oldEmailMasked}</p> : null}
                 <p>可迁移稿件：{preview.oldPostCount} 条</p>
               </div>
-              <label className="grid gap-1 text-xs font-bold text-slate-600 dark:text-slate-300">
-                验证邮箱
-                <Input
-                  value={email}
-                  type="email"
-                  placeholder="旧账号绑定的邮箱"
-                  disabled={busy}
-                  onChange={(event) => { setEmail(event.target.value); setCodeSent(false); }}
-                />
-              </label>
-              <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
-                <Input
-                  value={code}
-                  inputMode="numeric"
-                  maxLength={6}
-                  placeholder="邮箱验证码"
-                  disabled={busy}
-                  onChange={(event) => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
-                />
-                <Button variant="outline" disabled={sending || email.trim().length === 0} onClick={() => void sendCode()}>
-                  {sending ? "发送中" : codeSent ? "重新发送" : "发送验证码"}
-                </Button>
-              </div>
+              {preview.oldEmailMasked ? (
+                <>
+                  <label className="grid gap-1 text-xs font-bold text-slate-600 dark:text-slate-300">
+                    验证邮箱
+                    <Input
+                      value={email}
+                      type="email"
+                      placeholder="旧账号绑定的邮箱"
+                      disabled={busy}
+                      onChange={(event) => { setEmail(event.target.value); setCodeSent(false); }}
+                    />
+                  </label>
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+                    <Input
+                      value={code}
+                      inputMode="numeric"
+                      maxLength={6}
+                      placeholder="邮箱验证码"
+                      disabled={busy}
+                      onChange={(event) => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
+                    />
+                    <Button variant="outline" disabled={sending || email.trim().length === 0} onClick={() => void sendCode()}>
+                      {sending ? "发送中" : codeSent ? "重新发送" : "发送验证码"}
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                // 旧账号没绑邮箱：验证码发不出去，归属无法自助验证，
+                // 隐藏整个验证流程，直接给出管理员指引。
+                <p className="rounded-md bg-amber-50 px-2.5 py-2 text-xs font-bold leading-5 text-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
+                  旧账号没有绑定邮箱，无法发送验证码验证归属，自助合并不可用，请联系墙管理员处理。
+                </p>
+              )}
             </>
           ) : null}
 
@@ -227,7 +233,7 @@ export function AccountMergeDialog({
               以后再说
             </Button>
             <Button
-              disabled={busy || !preview || code.trim().length !== 6}
+              disabled={busy || !preview || !preview.oldEmailMasked || code.trim().length !== 6}
               onClick={() => void confirmMerge()}
             >
               {busy ? <LoaderIcon className="mr-1 size-4 animate-spin" /> : null}

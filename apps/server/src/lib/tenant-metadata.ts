@@ -201,8 +201,11 @@ export const operateEverManualKey = "operate_ever_manual";
  * 1. 当前仍在 manual 的墙（operate_mode=manual 就是直接证据）；
  * 2. 已经切回 bot、但审计日志里有 `tenant.operate_mode.update` 且
  *    `operateMode: "manual"` 的墙（切换动作都会留审计）。
- * 缺行时按这两条推断并**回写**标记——否则这些墙的用户永远看不到合并入口，
- * 且切回 bot 后审计证据会被当前模式掩盖。回写让后续读取不再重复推断。
+ * 缺行时按这两条推断并**回写**结果（true 或 false）——否则这些墙的用户
+ * 永远看不到合并入口，且切回 bot 后审计证据会被当前模式掩盖。
+ * 回写让后续读取不再重复查询审计，也便于用内存桩单测。
+ *
+ * 查询放大控制：标记行存在时只读一行直接返回；只有缺行才落到审计查询。
  */
 export async function readTenantEverManual(client: MetadataClient, tenantId: string): Promise<boolean> {
   const entry = await client.tenantMetadata.findUnique({
@@ -223,14 +226,14 @@ export async function readTenantEverManual(client: MetadataClient, tenantId: str
   // 证据 1：当前就是 manual 模式。
   const operateMode = await readTenantOperateMode(client, tenantId);
   if (operateMode === "manual") {
-    await backfillEverManual(client, tenantId);
+    await backfillEverManual(client, tenantId, true);
     return true;
   }
 
-  // 证据 2：审计日志里有切到 manual 的记录（写入用 prisma；client 可能是事务客户端）。
+  // 证据 2：审计日志里有切到 manual 的记录。
   // 不用 JSON path 过滤：Prisma 只在 PostgreSQL/MySQL 上支持，SQLite 会直接报错；
   // 模式切换审计每墙只有几条，全量拉回在 JS 里判断即可。
-  const modeAudits = await prisma.auditLog.findMany({
+  const modeAudits = await client.auditLog.findMany({
     where: { tenantId, action: "tenant.operate_mode.update" },
     select: { detail: true },
     orderBy: { createdAt: "desc" },
@@ -240,20 +243,19 @@ export async function readTenantEverManual(client: MetadataClient, tenantId: str
     return detail?.operateMode === "manual"
       || (typeof detail?.operateMode === "string" && detail.operateMode.toLowerCase() === "manual");
   });
-  if (hasManualAudit) {
-    await backfillEverManual(prisma, tenantId);
-    return true;
-  }
-  return false;
+  // 命中写 true；全部证据都不命中也回写 false，避免每次读取都重查审计。
+  // （后续管理员切 manual 时 PATCH 会用 true 覆盖，false 回写不会误伤。）
+  await backfillEverManual(client, tenantId, hasManualAudit);
+  return hasManualAudit;
 }
 
-/** 把推断出的「曾经历过 manual」补写回标记，避免每次读取都查审计。 */
-async function backfillEverManual(client: MetadataClient, tenantId: string): Promise<void> {
+/** 把推断结果补写回标记，避免每次读取都重查审计；回写失败不影响读取结果。 */
+async function backfillEverManual(client: MetadataClient, tenantId: string, value: boolean): Promise<void> {
   try {
     await client.tenantMetadata.upsert({
       where: { tenantId_key: { tenantId, key: operateEverManualKey } },
-      update: { value: true },
-      create: { tenantId, key: operateEverManualKey, value: true },
+      update: { value },
+      create: { tenantId, key: operateEverManualKey, value },
     });
   } catch {
     // 回写失败（例如 client 是事务内只读快照）不影响读取结果，下次读取再试。

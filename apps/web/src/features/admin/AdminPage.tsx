@@ -759,6 +759,7 @@ export function AdminPage({
         });
         await onSaved();
         toast.success("已开启「游客投稿」并切换到无 Bot 模式。");
+        notifyAccountMergePrompt();
         await reportOperateModeSideEffects("manual");
         return "enableAndSwitch";
       } catch (caught) {
@@ -803,6 +804,7 @@ export function AdminPage({
         });
         await onSaved();
         toast.success("已切换到无 Bot 模式（未开启进站通道，请尽快到「插件配置」补齐游客投稿）");
+        notifyAccountMergePrompt();
         await reportOperateModeSideEffects("manual");
         return "switchAnyway";
       } catch (caught) {

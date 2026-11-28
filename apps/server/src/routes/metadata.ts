@@ -76,7 +76,7 @@ const publicMetadataKeys = [
   manualWallQqKey,
 ] as const;
 
-const patchMetadataSchema = z.object({
+const patchMetadataSchemaBase = z.object({
   tenantName: z.string().min(1).max(80).optional(),
   slug: z.string().min(4).max(16).regex(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/).optional(),
   themeColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
@@ -118,6 +118,12 @@ const patchMetadataSchema = z.object({
   // 切到无 Bot 模式时顺手开启「游客投稿」插件：确认弹窗里选择「开启并切换」时传 true。
   enableGuestSubmissionOnManual: z.boolean().optional(),
 });
+
+/** 导出供单测验证 refine 语义：开启标志必须与 operateMode=manual 绑定。 */
+export const patchMetadataSchema = patchMetadataSchemaBase.refine(
+  (body) => body.enableGuestSubmissionOnManual !== true || body.operateMode === "manual",
+  { message: "enableGuestSubmissionOnManual 只能与 operateMode=manual 一起使用" },
+);
 
 function normalizeMetadata(entries: Array<{ key: string; value: unknown }>) {
   const record = Object.fromEntries(entries.map((entry) => [entry.key, entry.value]));
@@ -439,42 +445,25 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
       return reply.code(400).send({ message: "访问标识创建后不可修改" });
     }
 
-    // 前置校验：hourly/daily 频率对在下面事务里才校验，这里先按同样规则预检一次，
-    // 让「开启游客投稿并切换」在被拒绝的请求上不留下任何副作用（插件开关尚未写入）。
-    if (body.publishRateLimitHourly !== undefined && body.publishRateLimitDaily !== undefined) {
-      if (!isValidPublishRateLimits({ hourly: body.publishRateLimitHourly, daily: body.publishRateLimitDaily })) {
+    // 前置校验：只要 hourly 或 daily 任一传入，就用库中当前值合成 next 并按事务内
+    // 同一条规则校验，不通过直接 400，不写任何东西——让「开启游客投稿并切换」
+    // 在被拒绝的请求上不留下任何副作用（插件开关此时尚未写入）。
+    if (body.publishRateLimitHourly !== undefined || body.publishRateLimitDaily !== undefined) {
+      const current = await readTenantPublishRateLimits(prisma, context.selectedTenant.id);
+      const next = { hourly: body.publishRateLimitHourly ?? current.hourly, daily: body.publishRateLimitDaily ?? current.daily };
+      if (!isValidPublishRateLimits(next)) {
         return reply.code(400).send({ message: "每小时上限 × 12 不能超过每日上限" });
       }
     }
 
-    // 「开启游客投稿并切换」：先把插件开关打开，再继续走本次 PATCH 的其余字段。
-    // 必须在读取插件配置之后立刻合并写回（read-merge-write），
-    // 且放在本处理器的最前面，缩小与并发插件保存互相覆盖的窗口。
-    // 失败时直接中止切换，避免出现「模式已切、插件没开」的半程状态。
-    if (body.enableGuestSubmissionOnManual === true) {
+    // 「开启游客投稿并切换」的准备：读取当前插件配置（read-merge-write 的读侧）。
+    // 实际写入库与 operate_mode / 其余字段在下方同一个 $transaction 里一起提交，
+    // 失败整体回滚，不会出现「插件已开、模式未切」的半程状态。
+    // enabledBefore 提前取出，供事务成功后的审计日志使用。
+    let guestSubmissionEnabledBefore: boolean | null = null;
+    if (body.enableGuestSubmissionOnManual === true && body.operateMode === "manual") {
       const currentConfig = await readTenantPluginConfig(prisma, context.selectedTenant.id);
-      try {
-        await writeTenantPluginConfig(
-          prisma,
-          context.selectedTenant.id,
-          { ...currentConfig, guestSubmission: { enabled: true } },
-        );
-        await writeAuditLog({
-          tenantId: context.selectedTenant.id,
-          actorId: context.user.id,
-          action: "tenant.plugin.guestSubmission.enable",
-          targetType: "tenant_plugin",
-          targetId: "guestSubmission",
-          detail: {
-            summary: "已启用",
-            enabledBefore: currentConfig.guestSubmission.enabled,
-            enabledAfter: true,
-            reason: "switch_operate_mode_manual",
-          },
-        });
-      } catch {
-        return reply.code(500).send({ message: "开启「游客投稿」失败，未切换运营模式，请重试或到「插件配置」手动开启" });
-      }
+      guestSubmissionEnabledBefore = currentConfig.guestSubmission.enabled;
     }
 
     const tenantUpdate: { name?: string; themeColor?: string } = {};
@@ -544,9 +533,7 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
       }
       // 切到无 Bot 模式时校验进站通道：没有游客投稿 / 聚合登录自动建号，
       // 普通用户就无法注册进墙，管理员也无法代为创建账号。
-      // 「开启游客投稿并切换」在服务端内部拆成两步：先走插件配置的专用写路径
-      // （read-merge-write，不会用旧快照覆盖并发保存的插件设置），再切模式；
-      // 这里收到该标志时跳过 409 拦截，由下方处理逻辑负责先开插件。
+      // 「开启游客投稿并切换」时插件会在下方同一事务里写入，无需再拦。
       if (body.operateMode === "manual" && body.enableGuestSubmissionOnManual !== true) {
         const ingress = await readTenantIngressAvailabilityFromDb(prisma, context.selectedTenant.id);
         if (!ingress.available && body.confirmNoIngress !== true) {
@@ -579,6 +566,15 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
         if (!isValidPublishRateLimits(next)) return false;
         updates.push({ key: publishRateLimitMetadataKey, value: next });
       }
+      // 「开启游客投稿并切换」：插件配置与 operate_mode 在同一事务里提交，
+      // 任一步失败整体回滚，不会留下「插件已开、模式未切」的半程状态。
+      if (body.enableGuestSubmissionOnManual === true && body.operateMode === "manual") {
+        const currentConfig = await readTenantPluginConfig(transaction, context.selectedTenant.id);
+        await writeTenantPluginConfig(transaction, context.selectedTenant.id, {
+          ...currentConfig,
+          guestSubmission: { enabled: true },
+        });
+      }
       await Promise.all(updates.map((entry) => transaction.tenantMetadata.upsert({
           where: {
             tenantId_key: {
@@ -598,6 +594,24 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
       return true;
     });
     if (!valid) return reply.code(400).send({ message: "每小时上限 × 12 不能超过每日上限" });
+
+    // 插件开启的审计在事务确认成功后写：事务回滚时绝不留下「已启用」记录。
+    // enabledBefore 用事务前读取的值（配置已随事务更新，这里再读会拿到新状态）。
+    if (body.enableGuestSubmissionOnManual === true && body.operateMode === "manual") {
+      await writeAuditLog({
+        tenantId: context.selectedTenant.id,
+        actorId: context.user.id,
+        action: "tenant.plugin.guestSubmission.enable",
+        targetType: "tenant_plugin",
+        targetId: "guestSubmission",
+        detail: {
+          summary: "已启用",
+          enabledBefore: guestSubmissionEnabledBefore ?? false,
+          enabledAfter: true,
+          reason: "switch_operate_mode_manual",
+        },
+      });
+    }
 
     await writeAuditLog({
       tenantId: context.selectedTenant.id,
