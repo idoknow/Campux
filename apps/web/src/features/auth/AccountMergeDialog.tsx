@@ -252,6 +252,25 @@ export function AccountMergeDialog({
   );
 }
 
+/** 「以后再说」的本地标记：同一浏览器多标签页共享，用来在服务端结果回来前就刹住再次弹出。 */
+export const MERGE_PROMPT_DISMISSED_MARKER = "campux.accountMergePromptDismissed";
+
+export function markMergePromptDismissedLocally() {
+  try {
+    window.localStorage.setItem(MERGE_PROMPT_DISMISSED_MARKER, String(Date.now()));
+  } catch {
+    // 隐私模式/禁用存储时忽略：只是少一层本地去重，不影响服务端持久化。
+  }
+}
+
+export function isMergePromptDismissedLocally() {
+  try {
+    return window.localStorage.getItem(MERGE_PROMPT_DISMISSED_MARKER) !== null;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 「以后再说」之后的单独提示：明确告诉用户以后在哪里绑定。
  *

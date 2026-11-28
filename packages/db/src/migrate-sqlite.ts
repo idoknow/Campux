@@ -925,7 +925,13 @@ function applyMergePromptDismissedSqliteMigration(
   db.exec("BEGIN");
   try {
     if (!hasColumn) {
-      db.exec(`ALTER TABLE "User" ADD COLUMN "accountMergePromptDismissedAt" DATETIME`);
+      try {
+        db.exec(`ALTER TABLE "User" ADD COLUMN "accountMergePromptDismissedAt" DATETIME`);
+      } catch (error) {
+        // 两个进程同时迁移时，另一个可能刚提交完；列已存在就不算失败。
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/duplicate column name/i.test(message)) throw error;
+      }
     }
     db.run(
       `INSERT INTO "_prisma_migrations"

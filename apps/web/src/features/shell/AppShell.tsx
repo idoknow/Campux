@@ -52,6 +52,7 @@ export function AppShell({
   onPostsPageChange,
   onRefreshTenantData,
   onRefreshMe,
+  onMergePromptSkipped,
   adminUserDetailTarget,
   onOpenAdminUserDetail,
   onAdminUserDetailTargetConsumed,
@@ -99,6 +100,7 @@ export function AppShell({
   onPostsPageChange: (page: number) => void;
   onRefreshTenantData: () => Promise<void>;
   onRefreshMe: () => Promise<void>;
+  onMergePromptSkipped?: () => void;
   adminUserDetailTarget: { userId: string; nonce: number } | null;
   onOpenAdminUserDetail: (userId: string) => void;
   onAdminUserDetailTargetConsumed: () => void;
@@ -180,7 +182,13 @@ export function AppShell({
             </TabsContent>
 
             <TabsContent value="services" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:slide-in-from-bottom-1 data-[state=inactive]:hidden duration-300">
-              <ServicesPage me={me} metadata={metadata} loading={dataLoading} onProfileSaved={onRefreshMe} />
+              <ServicesPage
+                me={me}
+                metadata={metadata}
+                loading={dataLoading}
+                onProfileSaved={onRefreshMe}
+                onMergePromptSkipped={onMergePromptSkipped}
+              />
             </TabsContent>
 
             {canAccess(me.currentMembership.role, "admin") ? (

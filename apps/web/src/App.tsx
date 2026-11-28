@@ -20,7 +20,13 @@ import { TenantSelectionScreen } from "@/features/auth/TenantSelectionScreen";
 import { OAuthAuthorizeScreen } from "@/features/oauth/OAuthAuthorizeScreen";
 import { OpsStandaloneScreen } from "@/features/ops/OpsStandaloneScreen";
 import { OnboardingWizard } from "@/features/onboarding/OnboardingWizard";
-import { AccountMergeDialog, AccountMergeDismissedHint } from "@/features/auth/AccountMergeDialog";
+import {
+  AccountMergeDialog,
+  AccountMergeDismissedHint,
+  MERGE_PROMPT_DISMISSED_MARKER,
+  isMergePromptDismissedLocally,
+  markMergePromptDismissedLocally,
+} from "@/features/auth/AccountMergeDialog";
 import { SetupWizard } from "@/features/onboarding/SetupWizard";
 import { WallStatusScreen } from "@/features/onboarding/WallStatusScreen";
 import { AppShell } from "@/features/shell/AppShell";
@@ -103,6 +109,18 @@ const adminTabTitles: Record<AdminTab, string> = {
   pluginConfig: "插件",
 };
 
+/** 回查服务端是否已经记下跳过：用于请求超时后判断到底该说「已保存」还是「没保存」。 */
+async function isMergePromptDismissedOnServer() {
+  try {
+    const data = await api<{ shouldPrompt: boolean }>("/api/me/account-merge", {
+      signal: AbortSignal.timeout(5_000),
+    });
+    return data.shouldPrompt === false;
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [tenants, setTenants] = useState<TenantSummary[]>([]);
@@ -183,13 +201,24 @@ export function App() {
     if (accountMergeDismissed) return;
     if (!me.shouldPromptAccountMerge) return;
     if (!me.currentTenant || !me.currentMembership) return;
+    // 同一浏览器的另一个标签页刚点过「以后再说」时，先看本地标记，连请求都不发。
+    if (isMergePromptDismissedLocally()) return;
     let cancelled = false;
-    void api<{ shouldPrompt: boolean }>("/api/me/account-merge")
-      .then((data) => {
-        if (!cancelled && data.shouldPrompt) setAccountMergeOpen(true);
-      })
-      // 复核失败时保持不弹：提示是可选引导，宁可不打扰也不误弹。
-      .catch(() => undefined);
+    void (async () => {
+      // 5 秒超时 + 一次重试：网络抖动不该把这次登录的提示整个吞掉。
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const data = await api<{ shouldPrompt: boolean }>("/api/me/account-merge", {
+            signal: AbortSignal.timeout(5_000),
+          });
+          if (!cancelled && data.shouldPrompt) setAccountMergeOpen(true);
+          return;
+        } catch {
+          if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 1_200));
+        }
+      }
+      // 两次都失败：提示是可选的引导，宁可不打扰。
+    })();
     return () => {
       cancelled = true;
     };
@@ -205,6 +234,17 @@ export function App() {
     setAccountMergeDismissed(false);
   }, [promptUserId]);
 
+  // 另一个标签页点了「以后再说」：立刻收起本页可能还开着的合并弹窗。
+  useEffect(() => {
+    function handleStorage(event: StorageEvent) {
+      if (event.key !== MERGE_PROMPT_DISMISSED_MARKER || !event.newValue) return;
+      setAccountMergeDismissed(true);
+      setAccountMergeOpen(false);
+    }
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, []);
+
   function dismissAccountMerge() {
     setAccountMergeOpen(false);
     setAccountMergeDismissed(true);
@@ -216,6 +256,7 @@ export function App() {
   async function skipAccountMergeForGood() {
     setAccountMergeOpen(false);
     setAccountMergeDismissed(true);
+    markMergePromptDismissedLocally();
     setAccountMergeHintSaveState("pending");
     setAccountMergeHintOpen(true);
     try {
@@ -225,8 +266,12 @@ export function App() {
       });
       setAccountMergeHintSaveState("saved");
     } catch {
-      setAccountMergeHintSaveState("failed");
-      toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
+      // 超时/响应丢失时服务端可能已经写成功，先回查再决定要不要说「没保存」。
+      const persisted = await isMergePromptDismissedOnServer();
+      setAccountMergeHintSaveState(persisted ? "saved" : "failed");
+      if (!persisted) {
+        toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
+      }
     }
   }
 
@@ -872,6 +917,10 @@ export function App() {
   return (
     <>
       <AppShell
+        onMergePromptSkipped={() => {
+          setAccountMergeDismissed(true);
+          setAccountMergeOpen(false);
+        }}
         activeTab={activeTab}
       adminTab={route.kind === "tenant" && route.tab === "admin" ? (route.subTab as AdminTab | undefined) ?? "users" : "users"}
       me={me as AuthenticatedMe & { currentTenant: NonNullable<AuthenticatedMe["currentTenant"]>; currentMembership: NonNullable<AuthenticatedMe["currentMembership"]> }}

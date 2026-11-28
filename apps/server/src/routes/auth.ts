@@ -108,6 +108,17 @@ const resetPasswordSchema = z.object({
  *
  * Bot 侧本来就知道 `bot.tenantId`，直接传进来即可，两者口径一致。
  */
+function isSameOriginRequest(request: FastifyRequest) {
+  const origin = request.headers.origin;
+  // 浏览器同源 POST 一定带 Origin；没带说明不是浏览器发起的跨站请求，按同源处理。
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === request.headers.host;
+  } catch {
+    return false;
+  }
+}
+
 async function resolveResetChannelTenantId(
   userId: string,
   requestedTenantId?: string | null,
@@ -1303,6 +1314,11 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
     const context = await getSessionContext(request);
     if (!context) {
       return reply.code(401).send({ message: "请先登录" });
+    }
+    // 会话 cookie 是 SameSite=Lax：同站兄弟源（例如 *.campux.top 下的其它应用）的跨源 POST
+    // 仍会带上 cookie，所以这里显式比对 Origin，别让别的源替用户把引导永久关掉。
+    if (!isSameOriginRequest(request)) {
+      return reply.code(403).send({ message: "来源校验失败，请从本站操作" });
     }
     if (context.user.accountMergePromptDismissedAt) {
       // 幂等：重复点击保留首次时间，不刷新为最新一次。
