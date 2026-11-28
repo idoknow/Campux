@@ -244,18 +244,33 @@ export async function readTenantEverManual(client: MetadataClient, tenantId: str
       || (typeof detail?.operateMode === "string" && detail.operateMode.toLowerCase() === "manual");
   });
   // 命中写 true；全部证据都不命中也回写 false，避免每次读取都重查审计。
-  // （后续管理员切 manual 时 PATCH 会用 true 覆盖，false 回写不会误伤。）
+  // 负向回写是 **create-only**：只补缺失的行，绝不覆盖已有行——
+  // 并发下 PATCH 可能刚把标记提交为 true（切 manual），读取侧推断出的 false
+  // 若走 upsert 的 update 分支会把 true 冲掉，导致合并入口此后一直被隐藏。
   await backfillEverManual(client, tenantId, hasManualAudit);
   return hasManualAudit;
 }
 
-/** 把推断结果补写回标记，避免每次读取都重查审计；回写失败不影响读取结果。 */
+/**
+ * 把推断结果补写回标记，避免每次读取都重查审计；回写失败不影响读取结果。
+ * 正向（true）：upsert，缺失则建行、存在则刷新为 true（只会让功能更可用）。
+ * 负向（false）：仅当行不存在时创建；已存在的行一律不动，
+ * 不能用读取侧的否证推断覆盖已提交的 true。
+ */
 async function backfillEverManual(client: MetadataClient, tenantId: string, value: boolean): Promise<void> {
   try {
+    if (value) {
+      await client.tenantMetadata.upsert({
+        where: { tenantId_key: { tenantId, key: operateEverManualKey } },
+        update: { value: true },
+        create: { tenantId, key: operateEverManualKey, value: true },
+      });
+      return;
+    }
     await client.tenantMetadata.upsert({
       where: { tenantId_key: { tenantId, key: operateEverManualKey } },
-      update: { value },
-      create: { tenantId, key: operateEverManualKey, value },
+      update: {}, // create-only：行已存在（并发提交的 true 或 false）时保持原值
+      create: { tenantId, key: operateEverManualKey, value: false },
     });
   } catch {
     // 回写失败（例如 client 是事务内只读快照）不影响读取结果，下次读取再试。

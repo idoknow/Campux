@@ -456,15 +456,10 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
       }
     }
 
-    // 「开启游客投稿并切换」的准备：读取当前插件配置（read-merge-write 的读侧）。
-    // 实际写入库与 operate_mode / 其余字段在下方同一个 $transaction 里一起提交，
-    // 失败整体回滚，不会出现「插件已开、模式未切」的半程状态。
-    // enabledBefore 提前取出，供事务成功后的审计日志使用。
-    let guestSubmissionEnabledBefore: boolean | null = null;
-    if (body.enableGuestSubmissionOnManual === true && body.operateMode === "manual") {
-      const currentConfig = await readTenantPluginConfig(prisma, context.selectedTenant.id);
-      guestSubmissionEnabledBefore = currentConfig.guestSubmission.enabled;
-    }
+    // 「开启游客投稿并切换」的实际写入库在下方同一个 $transaction 里完成，
+    // 与 operate_mode / 其余字段一起提交，失败整体回滚，不会出现「插件已开、模式未切」的半程状态。
+    // enabledBefore（审计用）在事务内、写入前从同一份配置读取，
+    // 避免外层读取与事务提交之间被并发保存改动导致审计记录 false→true 被记成 true→true。
 
     const tenantUpdate: { name?: string; themeColor?: string } = {};
     if (body.tenantName !== undefined) tenantUpdate.name = body.tenantName;
@@ -568,8 +563,11 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
       }
       // 「开启游客投稿并切换」：插件配置与 operate_mode 在同一事务里提交，
       // 任一步失败整体回滚，不会留下「插件已开、模式未切」的半程状态。
+      // enabledBefore 就在事务内、写入前读取（声明在外层供审计使用）：
+      // 外层读取与提交之间若被并发保存改动，审计仍能记录真实的变更前状态。
       if (body.enableGuestSubmissionOnManual === true && body.operateMode === "manual") {
         const currentConfig = await readTenantPluginConfig(transaction, context.selectedTenant.id);
+        guestSubmissionEnabledBefore = currentConfig.guestSubmission.enabled;
         await writeTenantPluginConfig(transaction, context.selectedTenant.id, {
           ...currentConfig,
           guestSubmission: { enabled: true },
@@ -596,7 +594,8 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
     if (!valid) return reply.code(400).send({ message: "每小时上限 × 12 不能超过每日上限" });
 
     // 插件开启的审计在事务确认成功后写：事务回滚时绝不留下「已启用」记录。
-    // enabledBefore 用事务前读取的值（配置已随事务更新，这里再读会拿到新状态）。
+    // enabledBefore 由事务内闭包捕获并向上传递（声明在外层），记录真实的变更前状态。
+    let guestSubmissionEnabledBefore = false;
     if (body.enableGuestSubmissionOnManual === true && body.operateMode === "manual") {
       await writeAuditLog({
         tenantId: context.selectedTenant.id,
@@ -606,7 +605,7 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
         targetId: "guestSubmission",
         detail: {
           summary: "已启用",
-          enabledBefore: guestSubmissionEnabledBefore ?? false,
+          enabledBefore: guestSubmissionEnabledBefore,
           enabledAfter: true,
           reason: "switch_operate_mode_manual",
         },

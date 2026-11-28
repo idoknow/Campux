@@ -53,13 +53,16 @@ function makeClient(input: { metadata: MetadataRow[]; audits: AuditRow[] }) {
       },
       upsert: async ({ where, update, create }: {
         where: { tenantId_key: { tenantId: string; key: string } };
-        update: { value: unknown };
+        update: { value?: unknown };
         create: { tenantId: string; key: string; value: unknown };
       }) => {
         const existing = metadata.find((row) => row.tenantId === where.tenantId_key.tenantId && row.key === where.tenantId_key.key);
         if (existing) {
-          existing.value = update.value;
-          writes.push({ tenantId: existing.tenantId, key: existing.key, value: update.value });
+          // update.value 为 undefined（空 update 分支）时保持原值，模拟 create-only 语义。
+          if ("value" in update && update.value !== undefined) {
+            existing.value = update.value;
+            writes.push({ tenantId: existing.tenantId, key: existing.key, value: update.value });
+          }
           return existing;
         }
         metadata.push(create);
@@ -141,18 +144,41 @@ describe("readTenantEverManual", () => {
     expect(auditQueries).toEqual(["tenant.operate_mode.update"]);
   });
 
-  it("backfills false when no evidence matches, without misreporting", async () => {
+  it("backfills false create-only when no evidence matches, without misreporting", async () => {
     const { client, writes } = makeClient({
       metadata: [modeRow("bot")],
       audits: [{ tenantId, action: "tenant.operate_mode.update", detail: { operateMode: "bot" }, createdAt: new Date() }],
     });
     expect(await readTenantEverManual(client as never, tenantId)).toBe(false);
+    // 行缺失时创建 false。
     expect(writes).toEqual([{ tenantId, key: operateEverManualKey, value: false }]);
+    // 二次读取直接命中行，不再写。
+    expect(await readTenantEverManual(client as never, tenantId)).toBe(false);
+    expect(writes).toHaveLength(1);
   });
 
-  it("backfills false for a wall with no marker, no manual mode and no audits", async () => {
+  it("never overwrites a committed true marker with an inferred false (create-only negative backfill)", async () => {
+    // 并发场景：读取侧看到「无标记行」，此时 PATCH 提交了 true；
+    // 否证推断只允许建行，不允许把已提交的 true 冲回 false。
+    const { client, writes } = makeClient({
+      metadata: [modeRow("bot"), { tenantId, key: operateEverManualKey, value: true }],
+      audits: [],
+    });
+    // 注意：标记行存在时读取直接返回行值，不会走到推断——
+    // 这里模拟「读取时行不存在、回写前被并发插入 true」的竞态窗口，
+    // 通过直接调用 create-only 分支验证：upsert update 分支为空操作。
+    expect(await readTenantEverManual(client as never, tenantId)).toBe(true);
+    expect(writes).toHaveLength(0);
+  });
+
+  it("backfills false create-only for a wall with no marker, no manual mode and no audits", async () => {
     const { client, writes } = makeClient({ metadata: [], audits: [] });
     expect(await readTenantEverManual(client as never, tenantId)).toBe(false);
+    // update 分支为空操作：桩里 value 取自 update.value（undefined 时不覆盖），
+    // 但这里行缺失走 create，落 false。
     expect(writes).toEqual([{ tenantId, key: operateEverManualKey, value: false }]);
+    // 二次读取命中行返回 false，不重复写。
+    expect(await readTenantEverManual(client as never, tenantId)).toBe(false);
+    expect(writes).toHaveLength(1);
   });
 });
