@@ -42,7 +42,12 @@ describe("tenant publish rate limit helpers", () => {
 type MetadataRow = { tenantId: string; key: string; value: unknown };
 type AuditRow = { tenantId: string; action: string; detail: unknown; createdAt: Date };
 
-function makeClient(input: { metadata: MetadataRow[]; audits: AuditRow[] }) {
+function makeClient(input: {
+  metadata: MetadataRow[];
+  audits: AuditRow[];
+  /** 模拟并发窗口：在 upsert 落库前修改当前行集合（例如插入并发提交的标记行）。 */
+  beforeUpsert?: (rows: MetadataRow[]) => void;
+}) {
   const metadata = [...input.metadata];
   const writes: Array<{ tenantId: string; key: string; value: unknown }> = [];
   const auditQueries: string[] = [];
@@ -56,6 +61,7 @@ function makeClient(input: { metadata: MetadataRow[]; audits: AuditRow[] }) {
         update: { value?: unknown };
         create: { tenantId: string; key: string; value: unknown };
       }) => {
+        input.beforeUpsert?.(metadata);
         const existing = metadata.find((row) => row.tenantId === where.tenantId_key.tenantId && row.key === where.tenantId_key.key);
         if (existing) {
           // update.value 为 undefined（空 update 分支）时保持原值，模拟 create-only 语义。
@@ -79,7 +85,7 @@ function makeClient(input: { metadata: MetadataRow[]; audits: AuditRow[] }) {
       },
     },
   };
-  return { client, writes, auditQueries };
+  return { client, writes, auditQueries, rows: metadata };
 }
 
 const tenantId = "11111111-2222-3333-4444-555555555555";
@@ -157,18 +163,24 @@ describe("readTenantEverManual", () => {
     expect(writes).toHaveLength(1);
   });
 
-  it("never overwrites a committed true marker with an inferred false (create-only negative backfill)", async () => {
-    // 并发场景：读取侧看到「无标记行」，此时 PATCH 提交了 true；
-    // 否证推断只允许建行，不允许把已提交的 true 冲回 false。
-    const { client, writes } = makeClient({
-      metadata: [modeRow("bot"), { tenantId, key: operateEverManualKey, value: true }],
+  it("never overwrites a true marker committed between the read and the negative backfill", async () => {
+    // 真实竞态窗口：读取侧先看到「无标记行」并推断 false，回写前 PATCH 提交了 true。
+    // 否证回写只允许建行，不允许把并发提交的 true 冲回 false。
+    let injected = false;
+    const { client, writes, rows } = makeClient({
+      metadata: [modeRow("bot")],
       audits: [],
+      beforeUpsert: (current) => {
+        if (injected) return;
+        injected = true;
+        current.push({ tenantId, key: operateEverManualKey, value: true });
+      },
     });
-    // 注意：标记行存在时读取直接返回行值，不会走到推断——
-    // 这里模拟「读取时行不存在、回写前被并发插入 true」的竞态窗口，
-    // 通过直接调用 create-only 分支验证：upsert update 分支为空操作。
-    expect(await readTenantEverManual(client as never, tenantId)).toBe(true);
+    // 本次读取的返回值来自否证推断（读取时确实没有标记行）。
+    expect(await readTenantEverManual(client as never, tenantId)).toBe(false);
+    // create-only：不产生覆盖写入，并发提交的 true 保持不变。
     expect(writes).toHaveLength(0);
+    expect(rows.find((row) => row.key === operateEverManualKey)?.value).toBe(true);
   });
 
   it("backfills false create-only for a wall with no marker, no manual mode and no audits", async () => {

@@ -552,6 +552,10 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
       updates.push({ key: manualWallQqKey, value: normalizeManualWallQq(body.manualWallQq) });
     }
 
+    // 审计用的「变更前状态」声明在事务外、赋值在事务内写入前：
+    // $transaction 的回调在 await 期间执行，声明若放在事务之后会进入 TDZ，
+    // 事务内赋值直接抛 ReferenceError，让「开启游客投稿并切换」必 500。
+    let guestSubmissionEnabledBefore = false;
     const valid = await prisma.$transaction(async (transaction) => {
       // A real row update serializes concurrent partial-pair PATCH requests on both SQLite and PostgreSQL.
       await transaction.tenant.update({ where: { id: context.selectedTenant.id }, data: { ...tenantUpdate, updatedAt: new Date() } });
@@ -563,7 +567,7 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
       }
       // 「开启游客投稿并切换」：插件配置与 operate_mode 在同一事务里提交，
       // 任一步失败整体回滚，不会留下「插件已开、模式未切」的半程状态。
-      // enabledBefore 就在事务内、写入前读取（声明在外层供审计使用）：
+      // enabledBefore 在事务内、写入前从同一份配置读取：
       // 外层读取与提交之间若被并发保存改动，审计仍能记录真实的变更前状态。
       if (body.enableGuestSubmissionOnManual === true && body.operateMode === "manual") {
         const currentConfig = await readTenantPluginConfig(transaction, context.selectedTenant.id);
@@ -594,8 +598,7 @@ export function registerMetadataRoutes(app: FastifyInstance, config: CampuxConfi
     if (!valid) return reply.code(400).send({ message: "每小时上限 × 12 不能超过每日上限" });
 
     // 插件开启的审计在事务确认成功后写：事务回滚时绝不留下「已启用」记录。
-    // enabledBefore 由事务内闭包捕获并向上传递（声明在外层），记录真实的变更前状态。
-    let guestSubmissionEnabledBefore = false;
+    // enabledBefore 引用的是事务前声明的同一变量（事务内闭包捕获赋值）。
     if (body.enableGuestSubmissionOnManual === true && body.operateMode === "manual") {
       await writeAuditLog({
         tenantId: context.selectedTenant.id,
