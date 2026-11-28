@@ -137,8 +137,8 @@ export function App() {
   // 账号合并引导：登录/刷新后按 /api/me 的标记弹出一次；关闭后本会话不再打扰。
   const [accountMergeOpen, setAccountMergeOpen] = useState(false);
   const [accountMergeHintOpen, setAccountMergeHintOpen] = useState(false);
-  // 跳过是否真的写进库：提示里「不再自动弹出」这句只在写成功后说。
-  const [accountMergeHintPersisted, setAccountMergeHintPersisted] = useState(false);
+  // 跳过记录的保存状态：等待/成功/失败三态，提示文案据此变化。
+  const [accountMergeHintSaveState, setAccountMergeHintSaveState] = useState<"pending" | "saved" | "failed">("pending");
   const [accountMergeDismissed, setAccountMergeDismissed] = useState(false);
   const [locationKey, setLocationKey] = useState(0);
   const [error, setError] = useState("");
@@ -216,12 +216,16 @@ export function App() {
   async function skipAccountMergeForGood() {
     setAccountMergeOpen(false);
     setAccountMergeDismissed(true);
-    setAccountMergeHintPersisted(false);
+    setAccountMergeHintSaveState("pending");
     setAccountMergeHintOpen(true);
     try {
-      await api("/api/me/account-merge/dismiss", { method: "POST" });
-      setAccountMergeHintPersisted(true);
+      await api("/api/me/account-merge/dismiss", {
+        method: "POST",
+        signal: AbortSignal.timeout(10_000),
+      });
+      setAccountMergeHintSaveState("saved");
     } catch {
+      setAccountMergeHintSaveState("failed");
       toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
     }
   }
@@ -931,7 +935,7 @@ export function App() {
       <AccountMergeDismissedHint
         // 两个弹窗互斥：从入口重新打开合并弹窗时，不再叠一个提示在上面。
         open={accountMergeHintOpen && !accountMergeOpen}
-        persisted={accountMergeHintPersisted}
+        saveState={accountMergeHintSaveState}
         onClose={() => setAccountMergeHintOpen(false)}
       />
     </>

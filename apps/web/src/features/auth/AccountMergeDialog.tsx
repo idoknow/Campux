@@ -260,12 +260,12 @@ export function AccountMergeDialog({
  */
 export function AccountMergeDismissedHint({
   open,
-  persisted,
+  saveState,
   onClose,
 }: {
   open: boolean;
-  /** 跳过是否已写入服务端。没写成功时不承诺「不再弹出」，否则是在骗用户。 */
-  persisted: boolean;
+  /** 跳过记录的保存状态：等待中不能提前说「没保存」，也不能提前承诺「不再弹出」。 */
+  saveState: "pending" | "saved" | "failed";
   onClose: () => void;
 }) {
   return (
@@ -276,7 +276,11 @@ export function AccountMergeDismissedHint({
           <DialogDescription>
             这次先不绑定也没关系，稿件不会丢失。之后随时可以在「服务 → 账户设置 → 绑定之前的账号」
             完成绑定，那里也能看到可迁移的稿件数量。
-            {persisted ? "这个提示不会再自动弹出。" : "这次跳过没能保存，下次登录可能还会提示一次。"}
+            {saveState === "saved"
+              ? "这个提示不会再自动弹出。"
+              : saveState === "failed"
+                ? "这次跳过没能保存，下次登录可能还会提示一次。"
+                : "正在保存这次跳过设置…"}
           </DialogDescription>
         </DialogHeader>
         <div className="flex justify-end px-5 pb-5">
