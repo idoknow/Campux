@@ -137,6 +137,8 @@ export function App() {
   // 账号合并引导：登录/刷新后按 /api/me 的标记弹出一次；关闭后本会话不再打扰。
   const [accountMergeOpen, setAccountMergeOpen] = useState(false);
   const [accountMergeHintOpen, setAccountMergeHintOpen] = useState(false);
+  // 跳过是否真的写进库：提示里「不再自动弹出」这句只在写成功后说。
+  const [accountMergeHintPersisted, setAccountMergeHintPersisted] = useState(false);
   const [accountMergeDismissed, setAccountMergeDismissed] = useState(false);
   const [locationKey, setLocationKey] = useState(0);
   const [error, setError] = useState("");
@@ -214,9 +216,11 @@ export function App() {
   async function skipAccountMergeForGood() {
     setAccountMergeOpen(false);
     setAccountMergeDismissed(true);
+    setAccountMergeHintPersisted(false);
     setAccountMergeHintOpen(true);
     try {
       await api("/api/me/account-merge/dismiss", { method: "POST" });
+      setAccountMergeHintPersisted(true);
     } catch {
       toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
     }
@@ -925,7 +929,9 @@ export function App() {
       />
       {/* 「以后再说」之后的单独提示：明确告知以后的绑定入口。 */}
       <AccountMergeDismissedHint
-        open={accountMergeHintOpen}
+        // 两个弹窗互斥：从入口重新打开合并弹窗时，不再叠一个提示在上面。
+        open={accountMergeHintOpen && !accountMergeOpen}
+        persisted={accountMergeHintPersisted}
         onClose={() => setAccountMergeHintOpen(false)}
       />
     </>

@@ -258,7 +258,16 @@ export function AccountMergeDialog({
  * 与主弹窗分开是有意的——主弹窗负责「现在合并」，这个只负责告知入口，
  * 避免用户点完跳过就以为功能没了。
  */
-export function AccountMergeDismissedHint({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function AccountMergeDismissedHint({
+  open,
+  persisted,
+  onClose,
+}: {
+  open: boolean;
+  /** 跳过是否已写入服务端。没写成功时不承诺「不再弹出」，否则是在骗用户。 */
+  persisted: boolean;
+  onClose: () => void;
+}) {
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
       <DialogContent className="w-[min(420px,calc(100vw-32px))]">
@@ -266,7 +275,8 @@ export function AccountMergeDismissedHint({ open, onClose }: { open: boolean; on
           <DialogTitle>以后可以在哪里绑定？</DialogTitle>
           <DialogDescription>
             这次先不绑定也没关系，稿件不会丢失。之后随时可以在「服务 → 账户设置 → 绑定之前的账号」
-            完成绑定，那里也能看到可迁移的稿件数量。这个提示不会再自动弹出。
+            完成绑定，那里也能看到可迁移的稿件数量。
+            {persisted ? "这个提示不会再自动弹出。" : "这次跳过没能保存，下次登录可能还会提示一次。"}
           </DialogDescription>
         </DialogHeader>
         <div className="flex justify-end px-5 pb-5">

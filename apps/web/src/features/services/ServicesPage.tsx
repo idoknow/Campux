@@ -100,15 +100,18 @@ export function ServicesPage({
   // 服务页也能打开「绑定之前的账号」弹窗（登录时跳过的同学从这补）。
   const [accountMergeOpen, setAccountMergeOpen] = useState(false);
   const [accountMergeHintOpen, setAccountMergeHintOpen] = useState(false);
+  const [accountMergeHintPersisted, setAccountMergeHintPersisted] = useState(false);
 
   // 在这里点「以后再说」同样要持久化跳过，并提示以后从哪进——否则用户从
   // 服务页跳过之后，下次登录还会再被弹一次，与入口处行为不一致。
   async function skipAccountMergeForGood() {
     setAccountMergeOpen(false);
     // 先弹提示再发请求：请求卡住也不能让用户看不到入口。
+    setAccountMergeHintPersisted(false);
     setAccountMergeHintOpen(true);
     try {
       await api("/api/me/account-merge/dismiss", { method: "POST" });
+      setAccountMergeHintPersisted(true);
     } catch {
       toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
     }
@@ -376,7 +379,9 @@ export function ServicesPage({
         onMerged={onProfileSaved}
       />
       <AccountMergeDismissedHint
-        open={accountMergeHintOpen}
+        // 两个弹窗互斥：从入口重新打开合并弹窗时，不再叠一个提示在上面。
+        open={accountMergeHintOpen && !accountMergeOpen}
+        persisted={accountMergeHintPersisted}
         onClose={() => setAccountMergeHintOpen(false)}
       />
     </div>
