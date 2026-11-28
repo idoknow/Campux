@@ -174,13 +174,34 @@ export function App() {
 
   // 登录/刷新后：服务端标记了「该提示绑定旧账号」就弹一次。
   // 依赖 me 的存在与标记；用户关掉后本会话不再弹（accountMergeDismissed）。
+  // 弹窗前向服务端复核一次：另一个标签页刚点过「以后再说」时，本地 me 是旧快照，
+  // 直接用它会再弹一次（复核走 /api/me/account-merge，它读的是实时会话状态）。
   useEffect(() => {
     if (!me?.authenticated) return;
     if (accountMergeDismissed) return;
     if (!me.shouldPromptAccountMerge) return;
     if (!me.currentTenant || !me.currentMembership) return;
-    setAccountMergeOpen(true);
+    let cancelled = false;
+    void api<{ shouldPrompt: boolean }>("/api/me/account-merge")
+      .then((data) => {
+        if (!cancelled && data.shouldPrompt) setAccountMergeOpen(true);
+      })
+      // 复核失败时保持不弹：提示是可选引导，宁可不打扰也不误弹。
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [me, accountMergeDismissed]);
+
+  // 换账号（登出后重新登录）时要重置本次会话的跳过标记，
+  // 否则「保存跳过失败」的账号重新登录后仍会被压掉提示。
+  const lastPromptUserIdRef = useRef<string | null>(null);
+  const promptUserId = me?.authenticated ? me.user.id : null;
+  useEffect(() => {
+    if (lastPromptUserIdRef.current === promptUserId) return;
+    lastPromptUserIdRef.current = promptUserId;
+    setAccountMergeDismissed(false);
+  }, [promptUserId]);
 
   function dismissAccountMerge() {
     setAccountMergeOpen(false);
@@ -188,16 +209,17 @@ export function App() {
   }
 
   // 「以后再说」：持久化跳过（下次登录不再弹），并单独提示以后去哪里绑定。
+  // 提示要立刻弹出，不能等在请求后面——请求卡住时用户就看不到入口了。
   // 写入失败也要给出入口提示——这次跳过仍在本会话生效，只是下次登录还会弹一次。
   async function skipAccountMergeForGood() {
     setAccountMergeOpen(false);
     setAccountMergeDismissed(true);
+    setAccountMergeHintOpen(true);
     try {
       await api("/api/me/account-merge/dismiss", { method: "POST" });
     } catch {
       toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
     }
-    setAccountMergeHintOpen(true);
   }
 
   function navigate(nextRoute: AppRoute, mode: "push" | "replace" = "push") {

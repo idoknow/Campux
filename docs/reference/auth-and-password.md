@@ -62,7 +62,9 @@ description: 游客注册、QQ 聚合登录（OAuth）、忘记密码与修改�
 - 邮箱绑定的 QQ 与当前登录账号不一致时会明确提示；确认后两个账号的稿件与身份合并，
   旧账号停用但仍保留记录供审计。
 - 已绑邮箱或已合并过的账号不会再被询问。
-- 跳过也没关系：「服务 · 账户设置 · 绑定之前的账号」可以随时补做。
+- 点「以后再说」会把跳过时间记到账号上（`accountMergePromptDismissedAt`），
+  之后登录不再自动弹，并单独提示一次入口位置；绑定入口始终在
+  「服务 · 账户设置 · 绑定之前的账号」。
 
 ### 合并后用旧凭据登录
 
@@ -85,6 +87,7 @@ description: 游客注册、QQ 聚合登录（OAuth）、忘记密码与修改�
 | `POST /api/me/account-merge/preview` | 按旧 QQ 号查询可合并的账号与稿件数 |
 | `POST /api/me/account-merge/request-code` | 发送验证码到旧账号邮箱 |
 | `POST /api/me/account-merge/confirm` | 校验验证码并执行合并 |
+| `POST /api/me/account-merge/dismiss` | 「以后再说」：记录跳过时间，之后不再自动提示 |
 
 审计记录：`user.merge`。
 

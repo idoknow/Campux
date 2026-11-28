@@ -105,12 +105,13 @@ export function ServicesPage({
   // 服务页跳过之后，下次登录还会再被弹一次，与入口处行为不一致。
   async function skipAccountMergeForGood() {
     setAccountMergeOpen(false);
+    // 先弹提示再发请求：请求卡住也不能让用户看不到入口。
+    setAccountMergeHintOpen(true);
     try {
       await api("/api/me/account-merge/dismiss", { method: "POST" });
     } catch {
       toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
     }
-    setAccountMergeHintOpen(true);
   }
 
   // 账户设置/第三方登录的按钮点击后，对应面板渲染在页面底部；

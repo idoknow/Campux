@@ -1310,10 +1310,18 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
     }
     const dismissedAt = new Date();
     // 条件更新：并发两次点击只让先到的写入，后到的不覆盖时间。
-    await prisma.user.updateMany({
+    const { count } = await prisma.user.updateMany({
       where: { id: context.user.id, accountMergePromptDismissedAt: null },
       data: { accountMergePromptDismissedAt: dismissedAt },
     });
+    if (count === 0) {
+      // 并发落败：本次没写进去，返回库里真实保存的时间，别回一个假时间。
+      const fresh = await prisma.user.findUnique({
+        where: { id: context.user.id },
+        select: { accountMergePromptDismissedAt: true },
+      });
+      return { ok: true, dismissedAt: (fresh?.accountMergePromptDismissedAt ?? dismissedAt).toISOString() };
+    }
     return { ok: true, dismissedAt: dismissedAt.toISOString() };
   });
 

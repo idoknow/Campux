@@ -110,7 +110,7 @@ describe("shouldPromptAccountMerge", () => {
 
   it("still prompts when the dismissal field is absent from older callers", () => {
     // 老调用方只传 email/mergedAt；缺字段不能变成「永不提示」。
-    expect(shouldPromptAccountMerge({ email: null, mergedAt: null, accountMergePromptDismissedAt: null })).toBe(true);
+    expect(shouldPromptAccountMerge({ email: null, mergedAt: null })).toBe(true);
   });
 });
 

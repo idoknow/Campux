@@ -265,20 +265,12 @@ export function AccountMergeDismissedHint({ open, onClose }: { open: boolean; on
         <DialogHeader>
           <DialogTitle>以后可以在哪里绑定？</DialogTitle>
           <DialogDescription>
-            这次先不绑定也没关系，稿件不会丢失。之后随时可以在
-            「服务 · 账户设置 · 绑定之前的账号」里完成绑定，那里也能查看可迁移的稿件数量。
+            这次先不绑定也没关系，稿件不会丢失。之后随时可以在「服务 → 账户设置 → 绑定之前的账号」
+            完成绑定，那里也能看到可迁移的稿件数量。这个提示不会再自动弹出。
           </DialogDescription>
         </DialogHeader>
-        <div className="grid gap-3 px-5 pb-5">
-          <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold leading-5 text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-300">
-            <p>路径：底部导航「服务」→「账户设置」→「绑定之前的账号」</p>
-            <p className="mt-1 font-normal text-slate-500 dark:text-slate-400">
-              这个提示不会再自动弹出，需要时从上面的入口进入即可。
-            </p>
-          </div>
-          <div className="flex justify-end">
-            <Button onClick={onClose}>知道了</Button>
-          </div>
+        <div className="flex justify-end px-5 pb-5">
+          <Button onClick={onClose}>知道了</Button>
         </div>
       </DialogContent>
     </Dialog>
