@@ -188,6 +188,95 @@ export async function readTenantOperateMode(client: MetadataClient, tenantId: st
   return normalizeOperateMode(entry?.value);
 }
 
+// 粘性标记：这堵墙是否**曾经**处于无 Bot 模式。
+// 「绑定之前的账号」提示只对经历过模式切换的墙有意义——一直用机器人运营的墙里
+// 根本不存在「无 Bot 期网页注册的旧账号」，弹窗只会让用户困惑（输 QQ 号必然查不到）。
+// 用粘性标记而不是当前模式：切回 bot 后历史事实仍在，提示口径保持一致。
+export const operateEverManualKey = "operate_ever_manual";
+
+/**
+ * 读取粘性标记，并在标记缺失时从可靠历史自愈：
+ *
+ * 标记是本 PR 新增的，存量数据里没有这一行。两类墙确实经历过无 Bot 模式：
+ * 1. 当前仍在 manual 的墙（operate_mode=manual 就是直接证据）；
+ * 2. 已经切回 bot、但审计日志里有 `tenant.operate_mode.update` 且
+ *    `operateMode: "manual"` 的墙（切换动作都会留审计）。
+ * 缺行时按这两条推断并**回写**结果（true 或 false）——否则这些墙的用户
+ * 永远看不到合并入口，且切回 bot 后审计证据会被当前模式掩盖。
+ * 回写让后续读取不再重复查询审计，也便于用内存桩单测。
+ *
+ * 查询放大控制：标记行存在时只读一行直接返回；只有缺行才落到审计查询。
+ */
+export async function readTenantEverManual(client: MetadataClient, tenantId: string): Promise<boolean> {
+  const entry = await client.tenantMetadata.findUnique({
+    where: {
+      tenantId_key: {
+        tenantId,
+        key: operateEverManualKey,
+      },
+    },
+    select: {
+      value: true,
+    },
+  });
+  if (entry) {
+    return entry.value === true;
+  }
+
+  // 证据 1：当前就是 manual 模式。
+  const operateMode = await readTenantOperateMode(client, tenantId);
+  if (operateMode === "manual") {
+    await backfillEverManual(client, tenantId, true);
+    return true;
+  }
+
+  // 证据 2：审计日志里有切到 manual 的记录。
+  // 不用 JSON path 过滤：Prisma 只在 PostgreSQL/MySQL 上支持，SQLite 会直接报错；
+  // 模式切换审计每墙只有几条，全量拉回在 JS 里判断即可。
+  const modeAudits = await client.auditLog.findMany({
+    where: { tenantId, action: "tenant.operate_mode.update" },
+    select: { detail: true },
+    orderBy: { createdAt: "desc" },
+  });
+  const hasManualAudit = modeAudits.some((row) => {
+    const detail = row.detail as { operateMode?: unknown } | null;
+    return detail?.operateMode === "manual"
+      || (typeof detail?.operateMode === "string" && detail.operateMode.toLowerCase() === "manual");
+  });
+  // 命中写 true；全部证据都不命中也回写 false，避免每次读取都重查审计。
+  // 负向回写是 **create-only**：只补缺失的行，绝不覆盖已有行——
+  // 并发下 PATCH 可能刚把标记提交为 true（切 manual），读取侧推断出的 false
+  // 若走 upsert 的 update 分支会把 true 冲掉，导致合并入口此后一直被隐藏。
+  await backfillEverManual(client, tenantId, hasManualAudit);
+  return hasManualAudit;
+}
+
+/**
+ * 把推断结果补写回标记，避免每次读取都重查审计；回写失败不影响读取结果。
+ * 正向（true）：upsert，缺失则建行、存在则刷新为 true（只会让功能更可用）。
+ * 负向（false）：仅当行不存在时创建；已存在的行一律不动，
+ * 不能用读取侧的否证推断覆盖已提交的 true。
+ */
+async function backfillEverManual(client: MetadataClient, tenantId: string, value: boolean): Promise<void> {
+  try {
+    if (value) {
+      await client.tenantMetadata.upsert({
+        where: { tenantId_key: { tenantId, key: operateEverManualKey } },
+        update: { value: true },
+        create: { tenantId, key: operateEverManualKey, value: true },
+      });
+      return;
+    }
+    await client.tenantMetadata.upsert({
+      where: { tenantId_key: { tenantId, key: operateEverManualKey } },
+      update: {}, // create-only：行已存在（并发提交的 true 或 false）时保持原值
+      create: { tenantId, key: operateEverManualKey, value: false },
+    });
+  } catch {
+    // 回写失败（例如 client 是事务内只读快照）不影响读取结果，下次读取再试。
+  }
+}
+
 // 无 Bot 模式专属：管理员手动发说说时用来拼配文的模板，以及配置进站/渲染用的墙号 QQ。
 // 机器人模式沿用 BotAccount.publishTextTemplate，这里只在 system_operator/无 bot 场景生效。
 export const manualPublishTemplateKey = "manual_publish_template";

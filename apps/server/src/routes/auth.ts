@@ -5,7 +5,7 @@ import { randomInt } from "node:crypto";
 import { z } from "zod";
 import { clearSessionCookie, createSession, findActiveBan, getCookie, getSessionContext, hashToken, requireSession, sessionCookieName, setSessionCookie } from "../lib/auth";
 import { generateEmailCode, hashEmailCode, normalizeEmail, sendEmail, sendVerificationEmail } from "../lib/email";
-import { readTenantOperateMode, resolvePasswordResetChannel } from "../lib/tenant-metadata";
+import { readTenantEverManual, readTenantOperateMode, resolvePasswordResetChannel } from "../lib/tenant-metadata";
 import { readTenantPluginConfig } from "../lib/tenant-plugin-config";
 import {
   checkQqEmailMatchesQqUin,
@@ -13,7 +13,7 @@ import {
   readRegistrationEmailPolicy,
 } from "../lib/registration-email-policy";
 import { officialMailerAvailable, readTenantMailSenderConfig, sendTenantMail } from "../lib/tenant-mail-sender";
-import { buildMergePreview, findMergeCandidate, isMergeScopeSingleTenant, maskEmailForPreview, mergeUserAccounts, resolveActiveAccount, shouldPromptAccountMerge, UserMergeError } from "../lib/user-merge";
+import { buildMergePreview, findMergeCandidate, isMergeScopeSingleTenant, isSameUserQqUin, maskEmailForPreview, mergeUserAccounts, resolveActiveAccount, shouldPromptAccountMerge, UserMergeError } from "../lib/user-merge";
 import { prisma } from "../lib/prisma";
 import { toMembership, toPublicUser, toTenantSummary } from "../lib/serializers";
 import { resolveEffectiveTenantMembership } from "../lib/tenant-access";
@@ -391,6 +391,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
       const token = await createSession(user.id, hostTenant.id);
       setSessionCookie(reply, token);
       const visibleMemberships = hostMembership === undefined ? [] : [toMembership(hostMembership)];
+      // 提示绑定旧账号的前提：这堵墙经历过无 Bot 模式，否则不存在「旧账号」。
+      // shouldPromptAccountMerge 为 false 时无需查粘性标记，直接短路省一次查询。
+      const shouldPromptMerge = shouldPromptAccountMerge(user)
+        && (await readTenantEverManual(prisma, hostTenant.id));
 
       return {
         authenticated: true,
@@ -402,7 +406,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
         needsTenantSelection: false,
         hostLocked: true,
         // 靠私聊 Bot 建号、还没绑邮箱的同学：墙域名登录也要提示绑定旧账号（与通用分支一致）。
-        shouldPromptAccountMerge: shouldPromptAccountMerge(user),
+        shouldPromptAccountMerge: shouldPromptMerge,
         ...(mergedNotice ? { mergedAccount: mergedNotice } : {}),
       };
     }
@@ -427,6 +431,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
     const selectedTenantId = singleModeTenantId && singleModeMembership ? singleModeTenantId : onlyMembership?.tenantId ?? null;
     const token = await createSession(user.id, selectedTenantId);
     setSessionCookie(reply, token);
+    // 提示绑定旧账号的前提：目标墙经历过无 Bot 模式，否则不存在「旧账号」。
+    // shouldPromptAccountMerge 为 false 时无需查粘性标记，直接短路省一次查询。
+    const shouldPromptMerge = shouldPromptAccountMerge(user)
+      && (selectedTenantId ? await readTenantEverManual(prisma, selectedTenantId) : false);
 
     if (singleModeTenantId && singleModeMembership) {
       const tenant = await prisma.tenant.findUnique({
@@ -449,7 +457,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
         needsTenantSelection: false,
         hostLocked: false,
         // 靠私聊 Bot 建号、且还没绑过邮箱的同学：提示他把之前的网页账号绑过来。
-        shouldPromptAccountMerge: shouldPromptAccountMerge(user),
+        shouldPromptAccountMerge: shouldPromptMerge,
         ...(mergedNotice ? { mergedAccount: mergedNotice } : {}),
       };
     }
@@ -465,7 +473,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
       needsTenantSelection: !selectedTenantId && (visibleMemberships.length > 1 || systemAccessibleTenants.length > 0),
       hostLocked: false,
       // 靠私聊 Bot 建号、且还没绑过邮箱的同学：提示他把之前的网页账号绑过来。
-      shouldPromptAccountMerge: shouldPromptAccountMerge(user),
+      shouldPromptAccountMerge: shouldPromptMerge,
       ...(mergedNotice ? { mergedAccount: mergedNotice } : {}),
     };
   }
@@ -1215,6 +1223,12 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
     const systemAccessibleTenants = await listSystemAccessibleTenants(context.user.systemRole);
     const visibleMemberships = context.memberships.filter((membership) => membership.tenant.status !== "archived");
     const needsTenantSelection = !context.selectedTenant && (visibleMemberships.length > 1 || systemAccessibleTenants.length > 0);
+    // 「绑定之前的账号」提示只对经历过无 Bot 模式的墙有意义：
+    // 一直用机器人运营的墙里不存在「无 Bot 期网页注册的旧账号」，弹窗必然查无此号。
+    // shouldPromptAccountMerge 为 false 时无需查粘性标记，直接短路省一次查询。
+    const shouldPromptMerge = shouldPromptAccountMerge(context.user)
+      && context.selectedMembership !== null
+      && (context.selectedTenant ? await readTenantEverManual(prisma, context.selectedTenant.id) : false);
 
     return {
       authenticated: true,
@@ -1229,7 +1243,8 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
       needsTenantSelection,
       hostLocked: Boolean(context.hostTenant),
       // 首次登录引导：刷新页面后仍需恢复这个提示，所以放在 /api/me 里一起下发。
-      shouldPromptAccountMerge: shouldPromptAccountMerge(context.user) && context.selectedMembership !== null,
+      // 仅当这堵墙真的经历过无 Bot 模式（粘性标记）才提示。
+      shouldPromptAccountMerge: shouldPromptMerge,
     };
   });
 
@@ -1263,8 +1278,23 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
     if (!tenantId) {
       return { shouldPrompt: false, candidate: null };
     }
-    const shouldPrompt = shouldPromptAccountMerge(context.user) && context.selectedMembership !== null;
-    return { shouldPrompt, candidate: null, email: context.user.email ?? null };
+    // applicable 必须始终反映粘性标记的真实结果：已绑邮箱用户在从未 manual
+    // 的墙上也应该拿到 applicable=false（合并功能整体不适用），口径才一致。
+    // 标记行存在时 readTenantEverManual 只读一行；缺行才落审计查询，
+    // 且推断结果会回写，后续读取不再重复查询。
+    const everManual = await readTenantEverManual(prisma, tenantId);
+    if (!everManual) {
+      // 从未处于无 Bot 模式的墙没有「旧账号」可言：明确告知不适用，前端据此隐藏入口。
+      return { shouldPrompt: false, candidate: null, applicable: false };
+    }
+    return {
+      // shouldPromptAccountMerge 为 false 的账号无需查标记——但 applicable 已经
+      // 由上面的 readTenantEverManual 给出，这里短路只影响提示标记本身。
+      shouldPrompt: shouldPromptAccountMerge(context.user) && context.selectedMembership !== null,
+      candidate: null,
+      email: context.user.email ?? null,
+      applicable: true,
+    };
   });
 
   // 校验「之前账号的 QQ 号」并给出预览（不落库）。
@@ -1310,7 +1340,18 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
       oldQqUin: body.oldQqUin,
     });
     if (!candidate) {
-      return reply.code(404).send({ message: "没有找到这个 QQ 号对应的可合并旧账号" });
+      // 先区分「输了自己的 QQ」：账号存在且未合并，语义与「查无此号」完全不同。
+      if (await isSameUserQqUin(prisma, { targetUserId: context.user.id, oldQqUin: body.oldQqUin })) {
+        return reply.code(400).send({
+          code: "SAME_USER",
+          message: "这是当前登录账号自己的 QQ 号，无需绑定。请输入注册旧账号时用的另一个 QQ 号。",
+        });
+      }
+      return reply.code(404).send({
+        code: "OLD_NOT_FOUND",
+        message: "没有找到这个 QQ 号对应的可合并旧账号：该 QQ 号没有注册过账号，或已经合并过。"
+          + "如果之前的账号是用别的 QQ 号注册的，请改用那个 QQ 号查询。",
+      });
     }
     // 跨墙的旧号不能自助合并：在发码前就拒绝，避免用户白收一次验证码。
     if (!await isMergeScopeSingleTenant(prisma, { oldQqUin: body.oldQqUin, tenantId })) {
@@ -1394,7 +1435,18 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
       oldQqUin: body.oldQqUin,
     });
     if (!candidate) {
-      return reply.code(404).send({ message: "没有找到这个 QQ 号对应的可合并旧账号" });
+      // 与 preview / request-code 口径一致：输自己的 QQ 单独提示。
+      if (await isSameUserQqUin(prisma, { targetUserId: context.user.id, oldQqUin: body.oldQqUin })) {
+        return reply.code(400).send({
+          code: "SAME_USER",
+          message: "这是当前登录账号自己的 QQ 号，无需绑定。请输入注册旧账号时用的另一个 QQ 号。",
+        });
+      }
+      return reply.code(404).send({
+        code: "OLD_NOT_FOUND",
+        message: "没有找到这个 QQ 号对应的可合并旧账号：该 QQ 号没有注册过账号，或已经合并过。"
+          + "如果之前的账号是用别的 QQ 号注册的，请改用那个 QQ 号查询。",
+      });
     }
     const email = normalizeEmail(candidate.email ?? "");
     if (!email) {
@@ -1508,6 +1560,11 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
       currentTenant: toTenantSummary(tenant),
       currentMembership: { id: effectiveMembership.id, role: effectiveMembership.role },
       activeBan: membership ? toActiveBan(await findActiveBan(body.tenantId, context.user.id)) : null,
+      // 登录时还没选墙，completeLogin 可能给了 false；这里按新选的墙重算，
+      // 让多墙账号选完墙立即拿到与刷新页面一致的提示口径。
+      // shouldPromptAccountMerge 为 false 时无需查粘性标记，直接短路省一次查询。
+      shouldPromptAccountMerge: shouldPromptAccountMerge(context.user)
+        && (await readTenantEverManual(prisma, body.tenantId)),
     };
   });
 }

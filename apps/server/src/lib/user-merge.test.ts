@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { resolveActiveAccount, shouldPromptAccountMerge, UserMergeError } from "./user-merge";
+import { isSameUserQqUin, resolveActiveAccount, shouldPromptAccountMerge, UserMergeError } from "./user-merge";
 
 /**
  * `resolveActiveAccount` 接受任意 Prisma 客户端，这里用最小内存桩驱动真实实现，
@@ -19,6 +19,18 @@ function makeClient(rows: Row[]) {
     },
   };
   return { client, calls };
+}
+
+/** `isSameUserQqUin` 按 QQ 号查询，桩按 qqUin bigint 索引。 */
+function makeQqClient(rows: Array<{ id: string; qqUin: bigint }>) {
+  const byQq = new Map(rows.map((row) => [row.qqUin, row]));
+  return {
+    client: {
+      user: {
+        findUnique: async ({ where }: { where: { qqUin: bigint } }) => byQq.get(where.qqUin) ?? null,
+      },
+    },
+  };
 }
 
 describe("resolveActiveAccount", () => {
@@ -100,5 +112,29 @@ describe("UserMergeError CODE_STALE", () => {
     expect(error.code).toBe("CODE_STALE");
     expect(error.message).toBe("验证码已失效，请重新获取后重试");
     expect(error instanceof UserMergeError).toBe(true);
+  });
+});
+
+describe("isSameUserQqUin", () => {
+  it("matches when the QQ number belongs to the current account itself", async () => {
+    // findMergeCandidate 会因 id 相同排除这种情况；isSameUserQqUin 负责把它识别出来，
+    // 让路由层返回 SAME_USER 而不是误报 OLD_NOT_FOUND（preview 与 request-code 语义共用）。
+    const { client } = makeQqClient([{ id: "me", qqUin: 123456789n }]);
+    expect(await isSameUserQqUin(client as never, { targetUserId: "me", oldQqUin: "123456789" })).toBe(true);
+  });
+
+  it("does not match another account with a different QQ", async () => {
+    const { client } = makeQqClient([{ id: "other", qqUin: 987654321n }]);
+    expect(await isSameUserQqUin(client as never, { targetUserId: "me", oldQqUin: "987654321" })).toBe(false);
+  });
+
+  it("does not match when the QQ number is not registered", async () => {
+    const { client } = makeQqClient([]);
+    expect(await isSameUserQqUin(client as never, { targetUserId: "me", oldQqUin: "111222333" })).toBe(false);
+  });
+
+  it("does not match a non-numeric QQ input", async () => {
+    const { client } = makeQqClient([{ id: "me", qqUin: 123456789n }]);
+    expect(await isSameUserQqUin(client as never, { targetUserId: "me", oldQqUin: "not-a-number" })).toBe(false);
   });
 });

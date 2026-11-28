@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { LoaderIcon } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -43,6 +43,7 @@ export function AccountMergeDialog({
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
   const [message, setMessage] = useState("");
+  const [hint, setHint] = useState("");
   const [codeSent, setCodeSent] = useState(false);
 
   useEffect(() => {
@@ -52,6 +53,7 @@ export function AccountMergeDialog({
       setCode("");
       setPreview(null);
       setMessage("");
+      setHint("");
       setCodeSent(false);
     }
   }, [open]);
@@ -72,6 +74,9 @@ export function AccountMergeDialog({
       // 掩码邮箱不能直接填进输入框（会提交错地址），让机主自己填完整地址；
       // 掩码只用于确认「这个旧号绑的是我认识的那个邮箱」。
       setEmail("");
+      // 旧账号没绑邮箱时的「请联系管理员」提示由 JSX 里跟随预览卡片的 amber 块展示，
+      // 这里只需清掉上一次查询可能残留的 hint（如 OLD_NOT_FOUND 的指引），避免双份文案。
+      setHint("");
       // 注意措辞：合并后保留的是**当前**账号（QQ 不变），旧账号被停用。
       if (data.preview.oldQqUin !== currentQqUin) {
         setMessage(
@@ -81,7 +86,16 @@ export function AccountMergeDialog({
       }
     } catch (caught) {
       setPreview(null);
-      setMessage(caught instanceof Error ? caught.message : "查询失败");
+      const message = caught instanceof Error ? caught.message : "查询失败";
+      setMessage(message);
+      // 查无此号时顺手给一条出口提示：多数情况是「QQ 号输错了」或「旧号没绑邮箱无法自助合并」。
+      if (caught instanceof ApiError && caught.code === "OLD_NOT_FOUND") {
+        setHint(
+          "确认你输入的是注册旧账号时用的 QQ 号。若旧账号没有绑定邮箱，自助合并无法验证归属，请联系墙管理员处理。",
+        );
+      } else {
+        setHint("");
+      }
     } finally {
       setBusy(false);
     }
@@ -151,6 +165,7 @@ export function AccountMergeDialog({
                   setOldQqUin(event.target.value.replace(/\D/g, ""));
                   setPreview(null);
                   setCodeSent(false);
+                  setHint("");
                 }}
               />
               <Button variant="outline" disabled={busy || oldQqUin.length < 5} onClick={() => void loadPreview()}>
@@ -166,29 +181,39 @@ export function AccountMergeDialog({
                 {preview.oldEmailMasked ? <p>绑定邮箱：{preview.oldEmailMasked}</p> : null}
                 <p>可迁移稿件：{preview.oldPostCount} 条</p>
               </div>
-              <label className="grid gap-1 text-xs font-bold text-slate-600 dark:text-slate-300">
-                验证邮箱
-                <Input
-                  value={email}
-                  type="email"
-                  placeholder="旧账号绑定的邮箱"
-                  disabled={busy}
-                  onChange={(event) => { setEmail(event.target.value); setCodeSent(false); }}
-                />
-              </label>
-              <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
-                <Input
-                  value={code}
-                  inputMode="numeric"
-                  maxLength={6}
-                  placeholder="邮箱验证码"
-                  disabled={busy}
-                  onChange={(event) => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
-                />
-                <Button variant="outline" disabled={sending || email.trim().length === 0} onClick={() => void sendCode()}>
-                  {sending ? "发送中" : codeSent ? "重新发送" : "发送验证码"}
-                </Button>
-              </div>
+              {preview.oldEmailMasked ? (
+                <>
+                  <label className="grid gap-1 text-xs font-bold text-slate-600 dark:text-slate-300">
+                    验证邮箱
+                    <Input
+                      value={email}
+                      type="email"
+                      placeholder="旧账号绑定的邮箱"
+                      disabled={busy}
+                      onChange={(event) => { setEmail(event.target.value); setCodeSent(false); }}
+                    />
+                  </label>
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+                    <Input
+                      value={code}
+                      inputMode="numeric"
+                      maxLength={6}
+                      placeholder="邮箱验证码"
+                      disabled={busy}
+                      onChange={(event) => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
+                    />
+                    <Button variant="outline" disabled={sending || email.trim().length === 0} onClick={() => void sendCode()}>
+                      {sending ? "发送中" : codeSent ? "重新发送" : "发送验证码"}
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                // 旧账号没绑邮箱：验证码发不出去，归属无法自助验证，
+                // 隐藏整个验证流程，直接给出管理员指引。
+                <p className="rounded-md bg-amber-50 px-2.5 py-2 text-xs font-bold leading-5 text-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
+                  旧账号没有绑定邮箱，无法发送验证码验证归属，自助合并不可用，请联系墙管理员处理。
+                </p>
+              )}
             </>
           ) : null}
 
@@ -197,13 +222,18 @@ export function AccountMergeDialog({
               {message}
             </p>
           ) : null}
+          {hint ? (
+            <p className="rounded-md bg-slate-50 px-2.5 py-2 text-xs font-semibold leading-5 text-slate-600 dark:bg-slate-950/40 dark:text-slate-300">
+              {hint}
+            </p>
+          ) : null}
 
           <div className="flex flex-wrap justify-end gap-2">
             <Button variant="ghost" disabled={busy} onClick={onClose}>
               以后再说
             </Button>
             <Button
-              disabled={busy || !preview || code.trim().length !== 6}
+              disabled={busy || !preview || !preview.oldEmailMasked || code.trim().length !== 6}
               onClick={() => void confirmMerge()}
             >
               {busy ? <LoaderIcon className="mr-1 size-4 animate-spin" /> : null}
