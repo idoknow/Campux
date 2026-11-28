@@ -27,11 +27,14 @@ type MergePreview = {
 export function AccountMergeDialog({
   open,
   onClose,
+  onSkip,
   onMerged,
   currentQqUin,
 }: {
   open: boolean;
   onClose: () => void;
+  /** 点「以后再说」：调用方负责持久化这次跳过，并给出后续入口提示。 */
+  onSkip: () => void;
   onMerged: () => Promise<void> | void;
   /** 当前账号 QQ，用于提示「不一致」。 */
   currentQqUin: string;
@@ -229,7 +232,7 @@ export function AccountMergeDialog({
           ) : null}
 
           <div className="flex flex-wrap justify-end gap-2">
-            <Button variant="ghost" disabled={busy} onClick={onClose}>
+            <Button variant="ghost" disabled={busy} onClick={() => onSkip()}>
               以后再说
             </Button>
             <Button
@@ -243,6 +246,39 @@ export function AccountMergeDialog({
           <p className="text-center text-xs font-semibold text-slate-400">
             也可以稍后在「服务 · 账号设置」里绑定。
           </p>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * 「以后再说」之后的单独提示：明确告诉用户以后在哪里绑定。
+ *
+ * 与主弹窗分开是有意的——主弹窗负责「现在合并」，这个只负责告知入口，
+ * 避免用户点完跳过就以为功能没了。
+ */
+export function AccountMergeDismissedHint({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
+      <DialogContent className="w-[min(420px,calc(100vw-32px))]">
+        <DialogHeader>
+          <DialogTitle>以后可以在哪里绑定？</DialogTitle>
+          <DialogDescription>
+            这次先不绑定也没关系，稿件不会丢失。之后随时可以在
+            「服务 · 账户设置 · 绑定之前的账号」里完成绑定，那里也能查看可迁移的稿件数量。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid gap-3 px-5 pb-5">
+          <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold leading-5 text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-300">
+            <p>路径：底部导航「服务」→「账户设置」→「绑定之前的账号」</p>
+            <p className="mt-1 font-normal text-slate-500 dark:text-slate-400">
+              这个提示不会再自动弹出，需要时从上面的入口进入即可。
+            </p>
+          </div>
+          <div className="flex justify-end">
+            <Button onClick={onClose}>知道了</Button>
+          </div>
         </div>
       </DialogContent>
     </Dialog>

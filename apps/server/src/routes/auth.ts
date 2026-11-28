@@ -1297,6 +1297,26 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
     };
   });
 
+  // 用户点「以后再说」：记录时间，之后登录不再弹这个引导。
+  // 入口仍保留在「服务 · 账户设置 · 绑定之前的账号」，不影响自助合并。
+  app.post("/api/me/account-merge/dismiss", async (request, reply) => {
+    const context = await getSessionContext(request);
+    if (!context) {
+      return reply.code(401).send({ message: "请先登录" });
+    }
+    if (context.user.accountMergePromptDismissedAt) {
+      // 幂等：重复点击保留首次时间，不刷新为最新一次。
+      return { ok: true, dismissedAt: context.user.accountMergePromptDismissedAt.toISOString() };
+    }
+    const dismissedAt = new Date();
+    // 条件更新：并发两次点击只让先到的写入，后到的不覆盖时间。
+    await prisma.user.updateMany({
+      where: { id: context.user.id, accountMergePromptDismissedAt: null },
+      data: { accountMergePromptDismissedAt: dismissedAt },
+    });
+    return { ok: true, dismissedAt: dismissedAt.toISOString() };
+  });
+
   // 校验「之前账号的 QQ 号」并给出预览（不落库）。
   app.post("/api/me/account-merge/preview", async (request, reply) => {
     const context = await getSessionContext(request);

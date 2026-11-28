@@ -13,7 +13,7 @@ import { CampaignsPage } from "./CampaignsPage";
 import { AboutPage } from "./AboutPage";
 import { CampaignDetailPage } from "./CampaignDetailPage";
 import { OAuthBindingsPanel } from "./OAuthBindingsPanel";
-import { AccountMergeDialog } from "@/features/auth/AccountMergeDialog";
+import { AccountMergeDialog, AccountMergeDismissedHint } from "@/features/auth/AccountMergeDialog";
 import { BroadcastsPage } from "@/features/broadcast/BroadcastsPage";
 import { BroadcastIcon } from "@/features/broadcast/BroadcastIcon";
 import { GraduationsPage } from "@/features/graduation/GraduationsPage";
@@ -99,6 +99,19 @@ export function ServicesPage({
   const panelsRef = useRef<HTMLDivElement>(null);
   // 服务页也能打开「绑定之前的账号」弹窗（登录时跳过的同学从这补）。
   const [accountMergeOpen, setAccountMergeOpen] = useState(false);
+  const [accountMergeHintOpen, setAccountMergeHintOpen] = useState(false);
+
+  // 在这里点「以后再说」同样要持久化跳过，并提示以后从哪进——否则用户从
+  // 服务页跳过之后，下次登录还会再被弹一次，与入口处行为不一致。
+  async function skipAccountMergeForGood() {
+    setAccountMergeOpen(false);
+    try {
+      await api("/api/me/account-merge/dismiss", { method: "POST" });
+    } catch {
+      toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
+    }
+    setAccountMergeHintOpen(true);
+  }
 
   // 账户设置/第三方登录的按钮点击后，对应面板渲染在页面底部；
   // 自动平滑滚动过去，避免面板出现在视口外。
@@ -358,7 +371,12 @@ export function ServicesPage({
         open={accountMergeOpen}
         currentQqUin={me.user.qqUin}
         onClose={() => setAccountMergeOpen(false)}
+        onSkip={() => void skipAccountMergeForGood()}
         onMerged={onProfileSaved}
+      />
+      <AccountMergeDismissedHint
+        open={accountMergeHintOpen}
+        onClose={() => setAccountMergeHintOpen(false)}
       />
     </div>
   );

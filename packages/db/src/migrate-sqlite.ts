@@ -31,6 +31,7 @@ const USER_GRADUATION_MIGRATION_NAME = "20260925120000_add_user_graduation";
 const POST_PENDING_TAGS_MIGRATION_NAME = "20261004000000_add_pending_tags";
 const MANUAL_PUBLISH_RECORD_MIGRATION_NAME = "20261122150000_add_manual_publish_record";
 const EMAIL_VERIFY_USER_MERGE_MIGRATION_NAME = "20261122170000_add_email_verification_and_user_merge";
+const MERGE_PROMPT_DISMISSED_MIGRATION_NAME = "20261128170000_add_merge_prompt_dismissed";
 const AUTO_MODERATION_SCHEDULE_MIGRATION_NAME = "20261024120000_ai_auto_moderation_schedule_quota";
 const PRIVATE_FORWARD_GROUP_MIGRATION_NAME = "20261029120000_add_private_forward_group";
 const TENANT_PUBLISH_QUOTA_MIGRATION_NAME = "20261027120000_durable_tenant_publish_quota_reservations";
@@ -900,6 +901,53 @@ function applyEmailVerifyUserMergeSqliteMigration(
   logger.info({ migration: EMAIL_VERIFY_USER_MERGE_MIGRATION_NAME }, "sqlite incremental migration applied");
 }
 
+function applyMergePromptDismissedSqliteMigration(
+  db: Database,
+  doneNames: Set<string>,
+  applied: string[],
+  skipped: string[],
+  logger: SqliteMigrateLogger,
+): void {
+  const userTable = db
+    .query(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'User'`)
+    .get() as { present: number } | null;
+  if (!userTable) return;
+
+  if (doneNames.has(MERGE_PROMPT_DISMISSED_MIGRATION_NAME)) {
+    skipped.push(MERGE_PROMPT_DISMISSED_MIGRATION_NAME);
+    return;
+  }
+
+  const hasColumn =
+    (db.query(`SELECT 1 AS present FROM pragma_table_info('User') WHERE name = 'accountMergePromptDismissedAt'`).get() as { present: number } | null) !== null;
+
+  logger.info({ migration: MERGE_PROMPT_DISMISSED_MIGRATION_NAME }, "applying sqlite incremental migration");
+  db.exec("BEGIN");
+  try {
+    if (!hasColumn) {
+      db.exec(`ALTER TABLE "User" ADD COLUMN "accountMergePromptDismissedAt" DATETIME`);
+    }
+    db.run(
+      `INSERT INTO "_prisma_migrations"
+         ("id","checksum","migration_name","started_at","finished_at","applied_steps_count")
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)`,
+      [
+        randomUUID(),
+        checksumOf(`ALTER TABLE "User" ADD COLUMN "accountMergePromptDismissedAt" DATETIME`),
+        MERGE_PROMPT_DISMISSED_MIGRATION_NAME,
+      ],
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+
+  doneNames.add(MERGE_PROMPT_DISMISSED_MIGRATION_NAME);
+  applied.push(MERGE_PROMPT_DISMISSED_MIGRATION_NAME);
+  logger.info({ migration: MERGE_PROMPT_DISMISSED_MIGRATION_NAME }, "sqlite incremental migration applied");
+}
+
 function applyTenantPublishQuotaReservationSqliteMigration(db: Database, doneNames: Set<string>, applied: string[], skipped: string[], logger: SqliteMigrateLogger): void {
   if (doneNames.has(TENANT_PUBLISH_QUOTA_MIGRATION_NAME)) { skipped.push(TENANT_PUBLISH_QUOTA_MIGRATION_NAME); return; }
   const hasTable = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='TenantPublishQuotaReservation'").get() !== null;
@@ -1285,7 +1333,7 @@ export function applySqliteBaseline(
       // When the baseline was just applied fresh, the incremental migrations
       // are already embedded in the baseline schema. Record them as done so
       // they are skipped below.
-      for (const name of [FIRST_PRIVATE_MESSAGE_MIGRATION_NAME, LAST_PUBLISH_STARTED_AT_MIGRATION_NAME, REVIEW_QUEUE_REMINDER_AT_ALL_MIGRATION_NAME, VOTING_CAMPAIGNS_MIGRATION_NAME, CAMPAIGN_ADMIN_ONLY_MIGRATION_NAME, BROADCAST_NOTIFICATIONS_MIGRATION_NAME, TENANT_FEEDBACK_MIGRATION_NAME, TENANT_FEEDBACK_MESSAGES_MIGRATION_NAME, PLATFORM_FEEDBACK_MIGRATION_NAME, USER_GRADUATION_MIGRATION_NAME, POST_PENDING_TAGS_MIGRATION_NAME, MANUAL_PUBLISH_RECORD_MIGRATION_NAME, EMAIL_VERIFY_USER_MERGE_MIGRATION_NAME, TENANT_PUBLISH_QUOTA_MIGRATION_NAME, SCHOOL_RELATIONS_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTIONS_MIGRATION_NAME, SCHOOL_ENTITY_ALIASES_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTION_CURSOR_MIGRATION_NAME]) {
+      for (const name of [FIRST_PRIVATE_MESSAGE_MIGRATION_NAME, LAST_PUBLISH_STARTED_AT_MIGRATION_NAME, REVIEW_QUEUE_REMINDER_AT_ALL_MIGRATION_NAME, VOTING_CAMPAIGNS_MIGRATION_NAME, CAMPAIGN_ADMIN_ONLY_MIGRATION_NAME, BROADCAST_NOTIFICATIONS_MIGRATION_NAME, TENANT_FEEDBACK_MIGRATION_NAME, TENANT_FEEDBACK_MESSAGES_MIGRATION_NAME, PLATFORM_FEEDBACK_MIGRATION_NAME, USER_GRADUATION_MIGRATION_NAME, POST_PENDING_TAGS_MIGRATION_NAME, MANUAL_PUBLISH_RECORD_MIGRATION_NAME, EMAIL_VERIFY_USER_MERGE_MIGRATION_NAME, MERGE_PROMPT_DISMISSED_MIGRATION_NAME, TENANT_PUBLISH_QUOTA_MIGRATION_NAME, SCHOOL_RELATIONS_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTIONS_MIGRATION_NAME, SCHOOL_ENTITY_ALIASES_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTION_CURSOR_MIGRATION_NAME]) {
         if (!doneNames.has(name)) {
           doneNames.add(name);
           skipped.push(name);
@@ -1313,6 +1361,7 @@ export function applySqliteBaseline(
     applyPostPendingTagsSqliteMigration(db, doneNames, applied, skipped, logger);
     applyManualPublishRecordSqliteMigration(db, doneNames, applied, skipped, logger);
     applyEmailVerifyUserMergeSqliteMigration(db, doneNames, applied, skipped, logger);
+    applyMergePromptDismissedSqliteMigration(db, doneNames, applied, skipped, logger);
     applyAutoModerationScheduleSqliteMigration(db, doneNames, applied, skipped, logger);
     applyPrivateForwardGroupSqliteMigration(db, doneNames, applied, skipped, logger);
     applyTenantPublishQuotaReservationSqliteMigration(db, doneNames, applied, skipped, logger);

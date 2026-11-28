@@ -496,13 +496,20 @@ export async function resolveActiveAccount(
 }
 
 /**
- * 登录后是否需要提示「绑定之前的账号」。 *
+ * 登录后是否需要提示「绑定之前的账号」。
+ *
  * 用户的规则：管理员切换运营模式后，用户首次登录时提示；重复切换不再提示；
  * 已经绑定过邮箱、或已合并过的账号不再提示。
+ * 用户点过「以后再说」也不再提示（`accountMergePromptDismissedAt` 记录时间），
+ * 入口仍保留在「服务 · 账户设置 · 绑定之前的账号」。
  *
  * 这里用 `User.email`（已绑邮箱即视为无需提示）与 `User.mergedAt` 推导，
  * 避免再加一张「已提示过」的表：绑过邮箱的账号本来就不会走「Bot 建号」路径。
  */
-export function shouldPromptAccountMerge(user: { email: string | null; mergedAt: Date | null }): boolean {
-  return user.email === null && user.mergedAt === null;
+export function shouldPromptAccountMerge(user: {
+  email: string | null;
+  mergedAt: Date | null;
+  accountMergePromptDismissedAt?: Date | null;
+}): boolean {
+  return user.email === null && user.mergedAt === null && !user.accountMergePromptDismissedAt;
 }

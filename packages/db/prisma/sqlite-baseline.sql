@@ -28,6 +28,7 @@ CREATE TABLE "User" (
     "isTestAccount" BOOLEAN NOT NULL DEFAULT false,
     "mergedAt" DATETIME,
     "mergedIntoUserId" TEXT,
+    "accountMergePromptDismissedAt" DATETIME,
     "systemRole" TEXT,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

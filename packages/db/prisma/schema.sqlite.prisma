@@ -9,7 +9,6 @@ datasource db {
 }
 
 
-
 enum TenantStatus {
   active
   paused
@@ -133,6 +132,9 @@ model User {
   // mergedIntoUserId 指向合并后的主账号。旧号数据保留，便于审计与反查。
   mergedAt    DateTime?
   mergedIntoUserId String?
+  // 「绑定之前的账号」引导：用户点过「以后再说」后记录时间，之后登录不再弹窗。
+  // 入口仍保留在「服务 · 账户设置 · 绑定之前的账号」，不阻断自助合并。
+  accountMergePromptDismissedAt DateTime?
   systemRole  SystemRole?
   createdAt   DateTime           @default(now())
   memberships TenantMembership[]

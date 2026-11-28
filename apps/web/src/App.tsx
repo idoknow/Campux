@@ -20,7 +20,7 @@ import { TenantSelectionScreen } from "@/features/auth/TenantSelectionScreen";
 import { OAuthAuthorizeScreen } from "@/features/oauth/OAuthAuthorizeScreen";
 import { OpsStandaloneScreen } from "@/features/ops/OpsStandaloneScreen";
 import { OnboardingWizard } from "@/features/onboarding/OnboardingWizard";
-import { AccountMergeDialog } from "@/features/auth/AccountMergeDialog";
+import { AccountMergeDialog, AccountMergeDismissedHint } from "@/features/auth/AccountMergeDialog";
 import { SetupWizard } from "@/features/onboarding/SetupWizard";
 import { WallStatusScreen } from "@/features/onboarding/WallStatusScreen";
 import { AppShell } from "@/features/shell/AppShell";
@@ -136,6 +136,7 @@ export function App() {
   const [adminUserDetailTarget, setAdminUserDetailTarget] = useState<{ userId: string; nonce: number } | null>(null);
   // 账号合并引导：登录/刷新后按 /api/me 的标记弹出一次；关闭后本会话不再打扰。
   const [accountMergeOpen, setAccountMergeOpen] = useState(false);
+  const [accountMergeHintOpen, setAccountMergeHintOpen] = useState(false);
   const [accountMergeDismissed, setAccountMergeDismissed] = useState(false);
   const [locationKey, setLocationKey] = useState(0);
   const [error, setError] = useState("");
@@ -184,6 +185,19 @@ export function App() {
   function dismissAccountMerge() {
     setAccountMergeOpen(false);
     setAccountMergeDismissed(true);
+  }
+
+  // 「以后再说」：持久化跳过（下次登录不再弹），并单独提示以后去哪里绑定。
+  // 写入失败也要给出入口提示——这次跳过仍在本会话生效，只是下次登录还会弹一次。
+  async function skipAccountMergeForGood() {
+    setAccountMergeOpen(false);
+    setAccountMergeDismissed(true);
+    try {
+      await api("/api/me/account-merge/dismiss", { method: "POST" });
+    } catch {
+      toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
+    }
+    setAccountMergeHintOpen(true);
   }
 
   function navigate(nextRoute: AppRoute, mode: "push" | "replace" = "push") {
@@ -880,11 +894,17 @@ export function App() {
         open={accountMergeOpen}
         currentQqUin={me.user.qqUin}
         onClose={() => dismissAccountMerge()}
+        onSkip={() => void skipAccountMergeForGood()}
         onMerged={async () => {
           // 合并会把旧号稿件迁到当前账号，因此「我的稿件」列表必须一起刷新。
           await refreshMe();
           await refreshTenantData(postsPage);
         }}
+      />
+      {/* 「以后再说」之后的单独提示：明确告知以后的绑定入口。 */}
+      <AccountMergeDismissedHint
+        open={accountMergeHintOpen}
+        onClose={() => setAccountMergeHintOpen(false)}
       />
     </>
   );
