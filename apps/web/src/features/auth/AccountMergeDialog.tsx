@@ -255,29 +255,73 @@ export function AccountMergeDialog({
 /** 「以后再说」的本地标记：按账号区分，同一浏览器多标签页共享，用来在服务端结果回来前刹住再次弹出。 */
 const MERGE_PROMPT_DISMISSED_MARKER_PREFIX = "campux.accountMergePromptDismissed:";
 
+/**
+ * 临时标记的有效期。点「以后再说」时先写一份临时标记（跨标签页立刻生效）；
+ * 如果在请求返回前用户关掉了标签页，这份标记没人撤，过期后必须交回服务端判断，
+ * 不能因为它「没存上也算跳过」。
+ */
+const MERGE_PROMPT_DISMISSED_PROVISIONAL_TTL_MS = 60_000;
+
+type MergePromptDismissedMarker = { at: number; confirmed: boolean };
+
 export function mergePromptDismissedMarkerKey(userId: string) {
   return `${MERGE_PROMPT_DISMISSED_MARKER_PREFIX}${userId}`;
 }
 
-/** storage 事件里判断是不是这个标记（跨账号的标记也要收，只是不认）。 */
+/** storage 事件里判断是不是这个标记（别的账号的标记也要收，只是不认）。 */
 export function isMergePromptDismissedMarkerKey(key: string | null) {
   return Boolean(key && key.startsWith(MERGE_PROMPT_DISMISSED_MARKER_PREFIX));
 }
 
-export function markMergePromptDismissedLocally(userId: string) {
+function readMergePromptDismissedMarker(userId: string): MergePromptDismissedMarker | null {
   try {
-    window.localStorage.setItem(mergePromptDismissedMarkerKey(userId), String(Date.now()));
+    const raw = window.localStorage.getItem(mergePromptDismissedMarkerKey(userId));
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === "number") return { at: parsed, confirmed: false };
+    if (parsed && typeof parsed === "object" && typeof (parsed as { at?: unknown }).at === "number") {
+      const marker = parsed as { at: number; confirmed?: unknown };
+      return { at: marker.at, confirmed: marker.confirmed === true };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeMergePromptDismissedMarker(userId: string, confirmed: boolean) {
+  try {
+    window.localStorage.setItem(
+      mergePromptDismissedMarkerKey(userId),
+      JSON.stringify({ at: Date.now(), confirmed }),
+    );
   } catch {
     // 隐私模式/禁用存储时忽略：只是少一层本地去重，不影响服务端持久化。
   }
 }
 
+/** 点下「以后再说」的瞬间写：临时标记，60 秒内有效。 */
+export function markMergePromptDismissedLocally(userId: string) {
+  writeMergePromptDismissedMarker(userId, false);
+}
+
+/** 服务端确认写成功后再写：长期有效，和数据库里的状态一致。 */
+export function confirmMergePromptDismissedLocally(userId: string) {
+  writeMergePromptDismissedMarker(userId, true);
+}
+
 export function isMergePromptDismissedLocally(userId: string) {
+  const marker = readMergePromptDismissedMarker(userId);
+  if (!marker) return false;
+  if (marker.confirmed) return true;
+  if (Date.now() - marker.at <= MERGE_PROMPT_DISMISSED_PROVISIONAL_TTL_MS) return true;
+  // 临时标记过期：撤掉，交回服务端判断，别让「其实没存上」的跳过长期生效。
   try {
-    return window.localStorage.getItem(mergePromptDismissedMarkerKey(userId)) !== null;
+    window.localStorage.removeItem(mergePromptDismissedMarkerKey(userId));
   } catch {
-    return false;
+    // 忽略。
   }
+  return false;
 }
 
 /** 保存没确认成功时撤掉标记：否则下次登录会被一个「其实没存上」的标记压掉提示。 */

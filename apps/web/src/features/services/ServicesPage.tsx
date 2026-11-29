@@ -17,6 +17,7 @@ import {
   AccountMergeDialog,
   AccountMergeDismissedHint,
   clearMergePromptDismissedLocally,
+  confirmMergePromptDismissedLocally,
   markMergePromptDismissedLocally,
 } from "@/features/auth/AccountMergeDialog";
 import { BroadcastsPage } from "@/features/broadcast/BroadcastsPage";
@@ -125,6 +126,7 @@ export function ServicesPage({
         method: "POST",
         signal: AbortSignal.timeout(10_000),
       });
+      confirmMergePromptDismissedLocally(me.user.id);
       setAccountMergeHintSaveState("saved");
     } catch {
       // 超时/响应丢失时服务端可能已写成功，先回查再决定要不要说「没保存」。

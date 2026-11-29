@@ -24,10 +24,10 @@ import {
   AccountMergeDialog,
   AccountMergeDismissedHint,
   clearMergePromptDismissedLocally,
+  confirmMergePromptDismissedLocally,
   isMergePromptDismissedLocally,
   isMergePromptDismissedMarkerKey,
   markMergePromptDismissedLocally,
-  mergePromptDismissedMarkerKey,
 } from "@/features/auth/AccountMergeDialog";
 import { SetupWizard } from "@/features/onboarding/SetupWizard";
 import { WallStatusScreen } from "@/features/onboarding/WallStatusScreen";
@@ -243,9 +243,10 @@ export function App() {
   // 另一个标签页点了「以后再说」：立刻收起本页可能还开着的合并弹窗。
   useEffect(() => {
     function handleStorage(event: StorageEvent) {
-      if (!isMergePromptDismissedMarkerKey(event.key) || !event.newValue) return;
-      // 只认当前账号的标记：别人账号跳过不该影响本账号的提示。
-      if (!promptUserId || event.key !== mergePromptDismissedMarkerKey(promptUserId)) return;
+      if (!isMergePromptDismissedMarkerKey(event.key)) return;
+      // 只认当前账号且仍有效的标记：别人账号跳过、或临时标记已过期，都不该影响本账号。
+      if (!promptUserId) return;
+      if (!isMergePromptDismissedLocally(promptUserId)) return;
       setAccountMergeDismissed(true);
       setAccountMergeOpen(false);
     }
@@ -273,6 +274,7 @@ export function App() {
         method: "POST",
         signal: AbortSignal.timeout(10_000),
       });
+      if (userId) confirmMergePromptDismissedLocally(userId);
       setAccountMergeHintSaveState("saved");
     } catch {
       // 超时/响应丢失时服务端可能已经写成功，先回查再决定要不要说「没保存」。
