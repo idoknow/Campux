@@ -20,7 +20,15 @@ import { TenantSelectionScreen } from "@/features/auth/TenantSelectionScreen";
 import { OAuthAuthorizeScreen } from "@/features/oauth/OAuthAuthorizeScreen";
 import { OpsStandaloneScreen } from "@/features/ops/OpsStandaloneScreen";
 import { OnboardingWizard } from "@/features/onboarding/OnboardingWizard";
-import { AccountMergeDialog } from "@/features/auth/AccountMergeDialog";
+import {
+  AccountMergeDialog,
+  AccountMergeDismissedHint,
+  clearMergePromptDismissedLocally,
+  confirmMergePromptDismissedLocally,
+  isMergePromptDismissedLocally,
+  isMergePromptDismissedMarkerKey,
+  markMergePromptDismissedLocally,
+} from "@/features/auth/AccountMergeDialog";
 import { SetupWizard } from "@/features/onboarding/SetupWizard";
 import { WallStatusScreen } from "@/features/onboarding/WallStatusScreen";
 import { AppShell } from "@/features/shell/AppShell";
@@ -103,6 +111,22 @@ const adminTabTitles: Record<AdminTab, string> = {
   pluginConfig: "插件",
 };
 
+/**
+ * 回查服务端是否已经记下跳过：用于请求超时后判断到底该说「已保存」还是「没保存」。
+ * 必须看显式的 dismissed——shouldPrompt 为 false 可能只是「本来就不需要提示」
+ * （例如已绑邮箱、墙没过 manual），不代表跳过写成功了。
+ */
+async function isMergePromptDismissedOnServer() {
+  try {
+    const data = await api<{ dismissed?: boolean }>("/api/me/account-merge", {
+      signal: AbortSignal.timeout(5_000),
+    });
+    return data.dismissed === true;
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [tenants, setTenants] = useState<TenantSummary[]>([]);
@@ -136,6 +160,9 @@ export function App() {
   const [adminUserDetailTarget, setAdminUserDetailTarget] = useState<{ userId: string; nonce: number } | null>(null);
   // 账号合并引导：登录/刷新后按 /api/me 的标记弹出一次；关闭后本会话不再打扰。
   const [accountMergeOpen, setAccountMergeOpen] = useState(false);
+  const [accountMergeHintOpen, setAccountMergeHintOpen] = useState(false);
+  // 跳过记录的保存状态：等待/成功/失败三态，提示文案据此变化。
+  const [accountMergeHintSaveState, setAccountMergeHintSaveState] = useState<"pending" | "saved" | "failed">("pending");
   const [accountMergeDismissed, setAccountMergeDismissed] = useState(false);
   const [locationKey, setLocationKey] = useState(0);
   const [error, setError] = useState("");
@@ -173,17 +200,92 @@ export function App() {
 
   // 登录/刷新后：服务端标记了「该提示绑定旧账号」就弹一次。
   // 依赖 me 的存在与标记；用户关掉后本会话不再弹（accountMergeDismissed）。
+  // 弹窗前向服务端复核一次：另一个标签页刚点过「以后再说」时，本地 me 是旧快照，
+  // 直接用它会再弹一次（复核走 /api/me/account-merge，它读的是实时会话状态）。
   useEffect(() => {
     if (!me?.authenticated) return;
     if (accountMergeDismissed) return;
     if (!me.shouldPromptAccountMerge) return;
     if (!me.currentTenant || !me.currentMembership) return;
-    setAccountMergeOpen(true);
+    // 同一浏览器的另一个标签页刚点过「以后再说」时，先看本地标记，连请求都不发。
+    if (isMergePromptDismissedLocally(me.user.id)) return;
+    let cancelled = false;
+    void (async () => {
+      // 5 秒超时 + 一次重试：网络抖动不该把这次登录的提示整个吞掉。
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const data = await api<{ shouldPrompt: boolean }>("/api/me/account-merge", {
+            signal: AbortSignal.timeout(5_000),
+          });
+          if (!cancelled && data.shouldPrompt) setAccountMergeOpen(true);
+          return;
+        } catch {
+          if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 1_200));
+        }
+      }
+      // 两次都失败：提示是可选的引导，宁可不打扰。
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [me, accountMergeDismissed]);
+
+  // 换账号（登出后重新登录）时要重置本次会话的跳过标记，
+  // 否则「保存跳过失败」的账号重新登录后仍会被压掉提示。
+  const lastPromptUserIdRef = useRef<string | null>(null);
+  const promptUserId = me?.authenticated ? me.user.id : null;
+  useEffect(() => {
+    if (lastPromptUserIdRef.current === promptUserId) return;
+    lastPromptUserIdRef.current = promptUserId;
+    setAccountMergeDismissed(false);
+  }, [promptUserId]);
+
+  // 另一个标签页点了「以后再说」：立刻收起本页可能还开着的合并弹窗。
+  useEffect(() => {
+    function handleStorage(event: StorageEvent) {
+      if (!isMergePromptDismissedMarkerKey(event.key)) return;
+      // 只认当前账号且仍有效的标记：别人账号跳过、或临时标记已过期，都不该影响本账号。
+      if (!promptUserId) return;
+      if (!isMergePromptDismissedLocally(promptUserId)) return;
+      setAccountMergeDismissed(true);
+      setAccountMergeOpen(false);
+    }
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, [promptUserId]);
 
   function dismissAccountMerge() {
     setAccountMergeOpen(false);
     setAccountMergeDismissed(true);
+  }
+
+  // 「以后再说」：持久化跳过（下次登录不再弹），并单独提示以后去哪里绑定。
+  // 提示要立刻弹出，不能等在请求后面——请求卡住时用户就看不到入口了。
+  // 写入失败也要给出入口提示——这次跳过仍在本会话生效，只是下次登录还会弹一次。
+  async function skipAccountMergeForGood() {
+    setAccountMergeOpen(false);
+    setAccountMergeDismissed(true);
+    const userId = me?.authenticated ? me.user.id : null;
+    if (userId) markMergePromptDismissedLocally(userId);
+    setAccountMergeHintSaveState("pending");
+    setAccountMergeHintOpen(true);
+    try {
+      await api("/api/me/account-merge/dismiss", {
+        method: "POST",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (userId) confirmMergePromptDismissedLocally(userId);
+      setAccountMergeHintSaveState("saved");
+    } catch {
+      // 超时/响应丢失时服务端可能已经写成功，先回查再决定要不要说「没保存」。
+      const persisted = await isMergePromptDismissedOnServer();
+      setAccountMergeHintSaveState(persisted ? "saved" : "failed");
+      if (!persisted) {
+        // 没确认存上就撤掉本地标记：否则下次登录会被这个标记压掉提示。
+        if (userId) clearMergePromptDismissedLocally(userId);
+        toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
+      }
+    }
   }
 
   function navigate(nextRoute: AppRoute, mode: "push" | "replace" = "push") {
@@ -828,6 +930,10 @@ export function App() {
   return (
     <>
       <AppShell
+        onMergePromptSkipped={() => {
+          setAccountMergeDismissed(true);
+          setAccountMergeOpen(false);
+        }}
         activeTab={activeTab}
       adminTab={route.kind === "tenant" && route.tab === "admin" ? (route.subTab as AdminTab | undefined) ?? "users" : "users"}
       me={me as AuthenticatedMe & { currentTenant: NonNullable<AuthenticatedMe["currentTenant"]>; currentMembership: NonNullable<AuthenticatedMe["currentMembership"]> }}
@@ -880,11 +986,19 @@ export function App() {
         open={accountMergeOpen}
         currentQqUin={me.user.qqUin}
         onClose={() => dismissAccountMerge()}
+        onSkip={() => void skipAccountMergeForGood()}
         onMerged={async () => {
           // 合并会把旧号稿件迁到当前账号，因此「我的稿件」列表必须一起刷新。
           await refreshMe();
           await refreshTenantData(postsPage);
         }}
+      />
+      {/* 「以后再说」之后的单独提示：明确告知以后的绑定入口。 */}
+      <AccountMergeDismissedHint
+        // 两个弹窗互斥：从入口重新打开合并弹窗时，不再叠一个提示在上面。
+        open={accountMergeHintOpen && !accountMergeOpen}
+        saveState={accountMergeHintSaveState}
+        onClose={() => setAccountMergeHintOpen(false)}
       />
     </>
   );

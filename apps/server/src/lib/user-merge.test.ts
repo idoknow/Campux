@@ -103,6 +103,15 @@ describe("shouldPromptAccountMerge", () => {
   it("does not prompt for already-merged accounts", () => {
     expect(shouldPromptAccountMerge({ email: null, mergedAt: new Date() })).toBe(false);
   });
+
+  it("does not prompt after the user chose 以后再说", () => {
+    expect(shouldPromptAccountMerge({ email: null, mergedAt: null, accountMergePromptDismissedAt: new Date() })).toBe(false);
+  });
+
+  it("still prompts when the dismissal field is absent from older callers", () => {
+    // 老调用方只传 email/mergedAt；缺字段不能变成「永不提示」。
+    expect(shouldPromptAccountMerge({ email: null, mergedAt: null })).toBe(true);
+  });
 });
 
 describe("UserMergeError CODE_STALE", () => {

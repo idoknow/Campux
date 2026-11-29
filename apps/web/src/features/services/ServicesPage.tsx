@@ -13,7 +13,13 @@ import { CampaignsPage } from "./CampaignsPage";
 import { AboutPage } from "./AboutPage";
 import { CampaignDetailPage } from "./CampaignDetailPage";
 import { OAuthBindingsPanel } from "./OAuthBindingsPanel";
-import { AccountMergeDialog } from "@/features/auth/AccountMergeDialog";
+import {
+  AccountMergeDialog,
+  AccountMergeDismissedHint,
+  clearMergePromptDismissedLocally,
+  confirmMergePromptDismissedLocally,
+  markMergePromptDismissedLocally,
+} from "@/features/auth/AccountMergeDialog";
 import { BroadcastsPage } from "@/features/broadcast/BroadcastsPage";
 import { BroadcastIcon } from "@/features/broadcast/BroadcastIcon";
 import { GraduationsPage } from "@/features/graduation/GraduationsPage";
@@ -72,11 +78,14 @@ export function ServicesPage({
   metadata,
   loading,
   onProfileSaved,
+  onMergePromptSkipped,
 }: {
   me: AuthenticatedMe;
   metadata: TenantMetadata;
   loading: boolean;
   onProfileSaved: () => Promise<void>;
+  /** 本页点了「以后再说」：通知外层收起仍在等待的登录提示，别再把弹窗打开。 */
+  onMergePromptSkipped?: (() => void) | undefined;
 }) {
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -99,6 +108,45 @@ export function ServicesPage({
   const panelsRef = useRef<HTMLDivElement>(null);
   // 服务页也能打开「绑定之前的账号」弹窗（登录时跳过的同学从这补）。
   const [accountMergeOpen, setAccountMergeOpen] = useState(false);
+  const [accountMergeHintOpen, setAccountMergeHintOpen] = useState(false);
+  const [accountMergeHintSaveState, setAccountMergeHintSaveState] = useState<"pending" | "saved" | "failed">("pending");
+
+  // 在这里点「以后再说」同样要持久化跳过，并提示以后从哪进——否则用户从
+  // 服务页跳过之后，下次登录还会再被弹一次，与入口处行为不一致。
+  async function skipAccountMergeForGood() {
+    setAccountMergeOpen(false);
+    // 通知外层：本页已经跳过，App 那边待返回的复核结果不要再把弹窗打开。
+    onMergePromptSkipped?.();
+    markMergePromptDismissedLocally(me.user.id);
+    // 先弹提示再发请求：请求卡住也不能让用户看不到入口。
+    setAccountMergeHintSaveState("pending");
+    setAccountMergeHintOpen(true);
+    try {
+      await api("/api/me/account-merge/dismiss", {
+        method: "POST",
+        signal: AbortSignal.timeout(10_000),
+      });
+      confirmMergePromptDismissedLocally(me.user.id);
+      setAccountMergeHintSaveState("saved");
+    } catch {
+      // 超时/响应丢失时服务端可能已写成功，先回查再决定要不要说「没保存」。
+      let persisted = false;
+      try {
+        const data = await api<{ dismissed?: boolean }>("/api/me/account-merge", {
+          signal: AbortSignal.timeout(5_000),
+        });
+        persisted = data.dismissed === true;
+      } catch {
+        persisted = false;
+      }
+      setAccountMergeHintSaveState(persisted ? "saved" : "failed");
+      if (!persisted) {
+        // 没确认存上就撤掉本地标记，别让下次登录被假成功压掉提示。
+        clearMergePromptDismissedLocally(me.user.id);
+        toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
+      }
+    }
+  }
 
   // 账户设置/第三方登录的按钮点击后，对应面板渲染在页面底部；
   // 自动平滑滚动过去，避免面板出现在视口外。
@@ -358,7 +406,14 @@ export function ServicesPage({
         open={accountMergeOpen}
         currentQqUin={me.user.qqUin}
         onClose={() => setAccountMergeOpen(false)}
+        onSkip={() => void skipAccountMergeForGood()}
         onMerged={onProfileSaved}
+      />
+      <AccountMergeDismissedHint
+        // 两个弹窗互斥：从入口重新打开合并弹窗时，不再叠一个提示在上面。
+        open={accountMergeHintOpen && !accountMergeOpen}
+        saveState={accountMergeHintSaveState}
+        onClose={() => setAccountMergeHintOpen(false)}
       />
     </div>
   );

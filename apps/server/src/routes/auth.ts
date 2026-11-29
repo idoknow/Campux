@@ -108,6 +108,17 @@ const resetPasswordSchema = z.object({
  *
  * Bot 侧本来就知道 `bot.tenantId`，直接传进来即可，两者口径一致。
  */
+function isSameOriginRequest(request: FastifyRequest) {
+  const origin = request.headers.origin;
+  // 浏览器同源 POST 一定带 Origin；没带说明不是浏览器发起的跨站请求，按同源处理。
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === request.headers.host;
+  } catch {
+    return false;
+  }
+}
+
 async function resolveResetChannelTenantId(
   userId: string,
   requestedTenantId?: string | null,
@@ -1275,8 +1286,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
       return reply.code(401).send({ message: "请先登录" });
     }
     const tenantId = context.selectedTenant?.id ?? null;
+    // dismissed 是显式事实：前端用它区分「用户已跳过」和「本来就不需要提示」。
+    const dismissed = context.user.accountMergePromptDismissedAt !== null;
     if (!tenantId) {
-      return { shouldPrompt: false, candidate: null };
+      return { shouldPrompt: false, candidate: null, dismissed };
     }
     // applicable 必须始终反映粘性标记的真实结果：已绑邮箱用户在从未 manual
     // 的墙上也应该拿到 applicable=false（合并功能整体不适用），口径才一致。
@@ -1285,16 +1298,50 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
     const everManual = await readTenantEverManual(prisma, tenantId);
     if (!everManual) {
       // 从未处于无 Bot 模式的墙没有「旧账号」可言：明确告知不适用，前端据此隐藏入口。
-      return { shouldPrompt: false, candidate: null, applicable: false };
+      return { shouldPrompt: false, candidate: null, applicable: false, dismissed };
     }
     return {
       // shouldPromptAccountMerge 为 false 的账号无需查标记——但 applicable 已经
       // 由上面的 readTenantEverManual 给出，这里短路只影响提示标记本身。
       shouldPrompt: shouldPromptAccountMerge(context.user) && context.selectedMembership !== null,
+      dismissed,
       candidate: null,
       email: context.user.email ?? null,
       applicable: true,
     };
+  });
+
+  // 用户点「以后再说」：记录时间，之后登录不再弹这个引导。
+  // 入口仍保留在「服务 · 账户设置 · 绑定之前的账号」，不影响自助合并。
+  app.post("/api/me/account-merge/dismiss", async (request, reply) => {
+    const context = await getSessionContext(request);
+    if (!context) {
+      return reply.code(401).send({ message: "请先登录" });
+    }
+    // 会话 cookie 是 SameSite=Lax：同站兄弟源（例如 *.campux.top 下的其它应用）的跨源 POST
+    // 仍会带上 cookie，所以这里显式比对 Origin，别让别的源替用户把引导永久关掉。
+    if (!isSameOriginRequest(request)) {
+      return reply.code(403).send({ message: "来源校验失败，请从本站操作" });
+    }
+    if (context.user.accountMergePromptDismissedAt) {
+      // 幂等：重复点击保留首次时间，不刷新为最新一次。
+      return { ok: true, dismissedAt: context.user.accountMergePromptDismissedAt.toISOString() };
+    }
+    const dismissedAt = new Date();
+    // 条件更新：并发两次点击只让先到的写入，后到的不覆盖时间。
+    const { count } = await prisma.user.updateMany({
+      where: { id: context.user.id, accountMergePromptDismissedAt: null },
+      data: { accountMergePromptDismissedAt: dismissedAt },
+    });
+    if (count === 0) {
+      // 并发落败：本次没写进去，返回库里真实保存的时间，别回一个假时间。
+      const fresh = await prisma.user.findUnique({
+        where: { id: context.user.id },
+        select: { accountMergePromptDismissedAt: true },
+      });
+      return { ok: true, dismissedAt: (fresh?.accountMergePromptDismissedAt ?? dismissedAt).toISOString() };
+    }
+    return { ok: true, dismissedAt: dismissedAt.toISOString() };
   });
 
   // 校验「之前账号的 QQ 号」并给出预览（不落库）。

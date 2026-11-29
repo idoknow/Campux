@@ -956,7 +956,12 @@ auditLog: post.recall.manual_complete
 
 ```text
 operate_ever_manual = true  AND  email IS NULL  AND  mergedAt IS NULL
+AND  accountMergePromptDismissedAt IS NULL
 ```
+
+用户点过「以后再说」之后 `accountMergePromptDismissedAt` 被写入，上述条件不再成立，
+**下次登录不会再弹**；跳过时会单独弹一个提示，告知以后在
+「服务 → 账户设置 → 绑定之前的账号」完成绑定。
 
 也就是说：
 
@@ -1020,7 +1025,8 @@ operate_ever_manual = true  AND  email IS NULL  AND  mergedAt IS NULL
 
 ### 13.5 跳过与补做
 
-弹窗可以点「以后再说」跳过。之后随时可以在
+弹窗可以点「以后再说」跳过。点击后会记录到账号上（`accountMergePromptDismissedAt`），
+**下次登录不再自动弹出**，并立即单独提示一次入口位置。之后随时可以在
 **服务 · 账户设置 · 绑定之前的账号** 里补做。
 
 ### 13.6 合并后的登录行为

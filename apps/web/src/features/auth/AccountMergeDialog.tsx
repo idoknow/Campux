@@ -27,11 +27,14 @@ type MergePreview = {
 export function AccountMergeDialog({
   open,
   onClose,
+  onSkip,
   onMerged,
   currentQqUin,
 }: {
   open: boolean;
   onClose: () => void;
+  /** 点「以后再说」：调用方负责持久化这次跳过，并给出后续入口提示。 */
+  onSkip: () => void;
   onMerged: () => Promise<void> | void;
   /** 当前账号 QQ，用于提示「不一致」。 */
   currentQqUin: string;
@@ -229,7 +232,7 @@ export function AccountMergeDialog({
           ) : null}
 
           <div className="flex flex-wrap justify-end gap-2">
-            <Button variant="ghost" disabled={busy} onClick={onClose}>
+            <Button variant="ghost" disabled={busy} onClick={() => onSkip()}>
               以后再说
             </Button>
             <Button
@@ -243,6 +246,126 @@ export function AccountMergeDialog({
           <p className="text-center text-xs font-semibold text-slate-400">
             也可以稍后在「服务 · 账号设置」里绑定。
           </p>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** 「以后再说」的本地标记：按账号区分，同一浏览器多标签页共享，用来在服务端结果回来前刹住再次弹出。 */
+const MERGE_PROMPT_DISMISSED_MARKER_PREFIX = "campux.accountMergePromptDismissed:";
+
+/**
+ * 临时标记的有效期。点「以后再说」时先写一份临时标记（跨标签页立刻生效）；
+ * 如果在请求返回前用户关掉了标签页，这份标记没人撤，过期后必须交回服务端判断，
+ * 不能因为它「没存上也算跳过」。
+ */
+const MERGE_PROMPT_DISMISSED_PROVISIONAL_TTL_MS = 60_000;
+
+type MergePromptDismissedMarker = { at: number; confirmed: boolean };
+
+export function mergePromptDismissedMarkerKey(userId: string) {
+  return `${MERGE_PROMPT_DISMISSED_MARKER_PREFIX}${userId}`;
+}
+
+/** storage 事件里判断是不是这个标记（别的账号的标记也要收，只是不认）。 */
+export function isMergePromptDismissedMarkerKey(key: string | null) {
+  return Boolean(key && key.startsWith(MERGE_PROMPT_DISMISSED_MARKER_PREFIX));
+}
+
+function readMergePromptDismissedMarker(userId: string): MergePromptDismissedMarker | null {
+  try {
+    const raw = window.localStorage.getItem(mergePromptDismissedMarkerKey(userId));
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === "number") return { at: parsed, confirmed: false };
+    if (parsed && typeof parsed === "object" && typeof (parsed as { at?: unknown }).at === "number") {
+      const marker = parsed as { at: number; confirmed?: unknown };
+      return { at: marker.at, confirmed: marker.confirmed === true };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeMergePromptDismissedMarker(userId: string, confirmed: boolean) {
+  try {
+    window.localStorage.setItem(
+      mergePromptDismissedMarkerKey(userId),
+      JSON.stringify({ at: Date.now(), confirmed }),
+    );
+  } catch {
+    // 隐私模式/禁用存储时忽略：只是少一层本地去重，不影响服务端持久化。
+  }
+}
+
+/** 点下「以后再说」的瞬间写：临时标记，60 秒内有效。 */
+export function markMergePromptDismissedLocally(userId: string) {
+  writeMergePromptDismissedMarker(userId, false);
+}
+
+/** 服务端确认写成功后再写：长期有效，和数据库里的状态一致。 */
+export function confirmMergePromptDismissedLocally(userId: string) {
+  writeMergePromptDismissedMarker(userId, true);
+}
+
+export function isMergePromptDismissedLocally(userId: string) {
+  const marker = readMergePromptDismissedMarker(userId);
+  if (!marker) return false;
+  if (marker.confirmed) return true;
+  if (Date.now() - marker.at <= MERGE_PROMPT_DISMISSED_PROVISIONAL_TTL_MS) return true;
+  // 临时标记过期：撤掉，交回服务端判断，别让「其实没存上」的跳过长期生效。
+  try {
+    window.localStorage.removeItem(mergePromptDismissedMarkerKey(userId));
+  } catch {
+    // 忽略。
+  }
+  return false;
+}
+
+/** 保存没确认成功时撤掉标记：否则下次登录会被一个「其实没存上」的标记压掉提示。 */
+export function clearMergePromptDismissedLocally(userId: string) {
+  try {
+    window.localStorage.removeItem(mergePromptDismissedMarkerKey(userId));
+  } catch {
+    // 同上，忽略。
+  }
+}
+
+/**
+ * 「以后再说」之后的单独提示：明确告诉用户以后在哪里绑定。
+ *
+ * 与主弹窗分开是有意的——主弹窗负责「现在合并」，这个只负责告知入口，
+ * 避免用户点完跳过就以为功能没了。
+ */
+export function AccountMergeDismissedHint({
+  open,
+  saveState,
+  onClose,
+}: {
+  open: boolean;
+  /** 跳过记录的保存状态：等待中不能提前说「没保存」，也不能提前承诺「不再弹出」。 */
+  saveState: "pending" | "saved" | "failed";
+  onClose: () => void;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
+      <DialogContent className="w-[min(420px,calc(100vw-32px))]">
+        <DialogHeader>
+          <DialogTitle>以后可以在哪里绑定？</DialogTitle>
+          <DialogDescription>
+            这次先不绑定也没关系，稿件不会丢失。之后随时可以在「服务 → 账户设置 → 绑定之前的账号」
+            完成绑定，那里也能看到可迁移的稿件数量。
+            {saveState === "saved"
+              ? "这个提示不会再自动弹出。"
+              : saveState === "failed"
+                ? "这次跳过没能保存，下次登录可能还会提示一次。"
+                : "正在保存这次跳过设置…"}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex justify-end px-5 pb-5">
+          <Button onClick={onClose}>知道了</Button>
         </div>
       </DialogContent>
     </Dialog>
