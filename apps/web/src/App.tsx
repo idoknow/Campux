@@ -23,9 +23,11 @@ import { OnboardingWizard } from "@/features/onboarding/OnboardingWizard";
 import {
   AccountMergeDialog,
   AccountMergeDismissedHint,
-  MERGE_PROMPT_DISMISSED_MARKER,
+  clearMergePromptDismissedLocally,
   isMergePromptDismissedLocally,
+  isMergePromptDismissedMarkerKey,
   markMergePromptDismissedLocally,
+  mergePromptDismissedMarkerKey,
 } from "@/features/auth/AccountMergeDialog";
 import { SetupWizard } from "@/features/onboarding/SetupWizard";
 import { WallStatusScreen } from "@/features/onboarding/WallStatusScreen";
@@ -109,13 +111,17 @@ const adminTabTitles: Record<AdminTab, string> = {
   pluginConfig: "插件",
 };
 
-/** 回查服务端是否已经记下跳过：用于请求超时后判断到底该说「已保存」还是「没保存」。 */
+/**
+ * 回查服务端是否已经记下跳过：用于请求超时后判断到底该说「已保存」还是「没保存」。
+ * 必须看显式的 dismissed——shouldPrompt 为 false 可能只是「本来就不需要提示」
+ * （例如已绑邮箱、墙没过 manual），不代表跳过写成功了。
+ */
 async function isMergePromptDismissedOnServer() {
   try {
-    const data = await api<{ shouldPrompt: boolean }>("/api/me/account-merge", {
+    const data = await api<{ dismissed?: boolean }>("/api/me/account-merge", {
       signal: AbortSignal.timeout(5_000),
     });
-    return data.shouldPrompt === false;
+    return data.dismissed === true;
   } catch {
     return false;
   }
@@ -202,7 +208,7 @@ export function App() {
     if (!me.shouldPromptAccountMerge) return;
     if (!me.currentTenant || !me.currentMembership) return;
     // 同一浏览器的另一个标签页刚点过「以后再说」时，先看本地标记，连请求都不发。
-    if (isMergePromptDismissedLocally()) return;
+    if (isMergePromptDismissedLocally(me.user.id)) return;
     let cancelled = false;
     void (async () => {
       // 5 秒超时 + 一次重试：网络抖动不该把这次登录的提示整个吞掉。
@@ -237,13 +243,15 @@ export function App() {
   // 另一个标签页点了「以后再说」：立刻收起本页可能还开着的合并弹窗。
   useEffect(() => {
     function handleStorage(event: StorageEvent) {
-      if (event.key !== MERGE_PROMPT_DISMISSED_MARKER || !event.newValue) return;
+      if (!isMergePromptDismissedMarkerKey(event.key) || !event.newValue) return;
+      // 只认当前账号的标记：别人账号跳过不该影响本账号的提示。
+      if (!promptUserId || event.key !== mergePromptDismissedMarkerKey(promptUserId)) return;
       setAccountMergeDismissed(true);
       setAccountMergeOpen(false);
     }
     window.addEventListener("storage", handleStorage);
     return () => window.removeEventListener("storage", handleStorage);
-  }, []);
+  }, [promptUserId]);
 
   function dismissAccountMerge() {
     setAccountMergeOpen(false);
@@ -256,7 +264,8 @@ export function App() {
   async function skipAccountMergeForGood() {
     setAccountMergeOpen(false);
     setAccountMergeDismissed(true);
-    markMergePromptDismissedLocally();
+    const userId = me?.authenticated ? me.user.id : null;
+    if (userId) markMergePromptDismissedLocally(userId);
     setAccountMergeHintSaveState("pending");
     setAccountMergeHintOpen(true);
     try {
@@ -270,6 +279,8 @@ export function App() {
       const persisted = await isMergePromptDismissedOnServer();
       setAccountMergeHintSaveState(persisted ? "saved" : "failed");
       if (!persisted) {
+        // 没确认存上就撤掉本地标记：否则下次登录会被这个标记压掉提示。
+        if (userId) clearMergePromptDismissedLocally(userId);
         toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
       }
     }

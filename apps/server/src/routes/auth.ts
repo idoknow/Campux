@@ -1286,8 +1286,10 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
       return reply.code(401).send({ message: "请先登录" });
     }
     const tenantId = context.selectedTenant?.id ?? null;
+    // dismissed 是显式事实：前端用它区分「用户已跳过」和「本来就不需要提示」。
+    const dismissed = context.user.accountMergePromptDismissedAt !== null;
     if (!tenantId) {
-      return { shouldPrompt: false, candidate: null };
+      return { shouldPrompt: false, candidate: null, dismissed };
     }
     // applicable 必须始终反映粘性标记的真实结果：已绑邮箱用户在从未 manual
     // 的墙上也应该拿到 applicable=false（合并功能整体不适用），口径才一致。
@@ -1296,12 +1298,13 @@ export function registerAuthRoutes(app: FastifyInstance, config: CampuxConfig) {
     const everManual = await readTenantEverManual(prisma, tenantId);
     if (!everManual) {
       // 从未处于无 Bot 模式的墙没有「旧账号」可言：明确告知不适用，前端据此隐藏入口。
-      return { shouldPrompt: false, candidate: null, applicable: false };
+      return { shouldPrompt: false, candidate: null, applicable: false, dismissed };
     }
     return {
       // shouldPromptAccountMerge 为 false 的账号无需查标记——但 applicable 已经
       // 由上面的 readTenantEverManual 给出，这里短路只影响提示标记本身。
       shouldPrompt: shouldPromptAccountMerge(context.user) && context.selectedMembership !== null,
+      dismissed,
       candidate: null,
       email: context.user.email ?? null,
       applicable: true,

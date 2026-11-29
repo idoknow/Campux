@@ -16,6 +16,7 @@ import { OAuthBindingsPanel } from "./OAuthBindingsPanel";
 import {
   AccountMergeDialog,
   AccountMergeDismissedHint,
+  clearMergePromptDismissedLocally,
   markMergePromptDismissedLocally,
 } from "@/features/auth/AccountMergeDialog";
 import { BroadcastsPage } from "@/features/broadcast/BroadcastsPage";
@@ -115,7 +116,7 @@ export function ServicesPage({
     setAccountMergeOpen(false);
     // 通知外层：本页已经跳过，App 那边待返回的复核结果不要再把弹窗打开。
     onMergePromptSkipped?.();
-    markMergePromptDismissedLocally();
+    markMergePromptDismissedLocally(me.user.id);
     // 先弹提示再发请求：请求卡住也不能让用户看不到入口。
     setAccountMergeHintSaveState("pending");
     setAccountMergeHintOpen(true);
@@ -129,15 +130,17 @@ export function ServicesPage({
       // 超时/响应丢失时服务端可能已写成功，先回查再决定要不要说「没保存」。
       let persisted = false;
       try {
-        const data = await api<{ shouldPrompt: boolean }>("/api/me/account-merge", {
+        const data = await api<{ dismissed?: boolean }>("/api/me/account-merge", {
           signal: AbortSignal.timeout(5_000),
         });
-        persisted = data.shouldPrompt === false;
+        persisted = data.dismissed === true;
       } catch {
         persisted = false;
       }
       setAccountMergeHintSaveState(persisted ? "saved" : "failed");
       if (!persisted) {
+        // 没确认存上就撤掉本地标记，别让下次登录被假成功压掉提示。
+        clearMergePromptDismissedLocally(me.user.id);
         toast.warning("这次跳过的记录没能保存，下次登录可能还会提示一次。");
       }
     }

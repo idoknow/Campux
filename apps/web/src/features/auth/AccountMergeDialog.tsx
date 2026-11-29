@@ -252,22 +252,40 @@ export function AccountMergeDialog({
   );
 }
 
-/** 「以后再说」的本地标记：同一浏览器多标签页共享，用来在服务端结果回来前就刹住再次弹出。 */
-export const MERGE_PROMPT_DISMISSED_MARKER = "campux.accountMergePromptDismissed";
+/** 「以后再说」的本地标记：按账号区分，同一浏览器多标签页共享，用来在服务端结果回来前刹住再次弹出。 */
+const MERGE_PROMPT_DISMISSED_MARKER_PREFIX = "campux.accountMergePromptDismissed:";
 
-export function markMergePromptDismissedLocally() {
+export function mergePromptDismissedMarkerKey(userId: string) {
+  return `${MERGE_PROMPT_DISMISSED_MARKER_PREFIX}${userId}`;
+}
+
+/** storage 事件里判断是不是这个标记（跨账号的标记也要收，只是不认）。 */
+export function isMergePromptDismissedMarkerKey(key: string | null) {
+  return Boolean(key && key.startsWith(MERGE_PROMPT_DISMISSED_MARKER_PREFIX));
+}
+
+export function markMergePromptDismissedLocally(userId: string) {
   try {
-    window.localStorage.setItem(MERGE_PROMPT_DISMISSED_MARKER, String(Date.now()));
+    window.localStorage.setItem(mergePromptDismissedMarkerKey(userId), String(Date.now()));
   } catch {
     // 隐私模式/禁用存储时忽略：只是少一层本地去重，不影响服务端持久化。
   }
 }
 
-export function isMergePromptDismissedLocally() {
+export function isMergePromptDismissedLocally(userId: string) {
   try {
-    return window.localStorage.getItem(MERGE_PROMPT_DISMISSED_MARKER) !== null;
+    return window.localStorage.getItem(mergePromptDismissedMarkerKey(userId)) !== null;
   } catch {
     return false;
+  }
+}
+
+/** 保存没确认成功时撤掉标记：否则下次登录会被一个「其实没存上」的标记压掉提示。 */
+export function clearMergePromptDismissedLocally(userId: string) {
+  try {
+    window.localStorage.removeItem(mergePromptDismissedMarkerKey(userId));
+  } catch {
+    // 同上，忽略。
   }
 }
 
