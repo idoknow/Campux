@@ -324,9 +324,13 @@ model TenantMetadata {
   @@unique([tenantId, key])
 }
 
+// OAuth 客户端分两个层级：
+//   - tenantId 非空：租户级，只能在该校园墙授权登录（原有行为）。
+//   - tenantId 为空：平台级，任何校园墙内都能发起授权，userinfo 可返回该用户
+//     加入的全部校园墙及各自角色，以及本次从哪个校园墙授权。
 model OAuthClient {
   id                  String                    @id @default(uuid())
-  tenantId            String
+  tenantId            String?
   clientId            String                    @unique
   clientSecretHash    String?
   name                String
@@ -337,7 +341,7 @@ model OAuthClient {
   scopes              Json                      @default("[]")
   createdAt           DateTime                  @default(now())
   updatedAt           DateTime                  @updatedAt
-  tenant              Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant              Tenant?                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   authorizationCodes  OAuthAuthorizationCode[]
   accessTokens        OAuthAccessToken[]
 

@@ -19,9 +19,16 @@ import {
   parseScopeList,
   verifyPkceChallenge,
   decryptState,
+  type OAuthServerSettings,
 } from "../lib/oauth";
-
-const oauthSettingsKey = "oauth_server";
+import {
+  platformOAuthScopes,
+  readOAuthSettingsForClient,
+  readPlatformOAuthSettings,
+  readTenantOAuthSettings,
+  tenantOAuthScopes,
+  tenantOAuthSettingsKey,
+} from "../lib/oauth-server";
 
 const oauthServerSettingsSchema = z.object({
   enabled: z.boolean().default(defaultOAuthServerSettings.enabled),
@@ -110,25 +117,20 @@ export function registerOAuthRoutes(app: FastifyInstance) {
       grant_types_supported: ["authorization_code", "refresh_token"],
       token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "none"],
       code_challenge_methods_supported: ["S256"],
-      scopes_supported: ["profile", "tenant"],
+      scopes_supported: ["profile", "tenant", "tenants"],
     };
   });
 
   app.get("/api/oauth/clients/:clientId", async (request, reply) => {
     const context = await requireTenantContext(request, reply);
     const { clientId } = oauthClientInfoParamsSchema.parse(request.params);
-    const client = await prisma.oAuthClient.findFirst({
-      where: {
-        tenantId: context.selectedTenant.id,
-        clientId,
-      },
-    });
+    const client = await findAuthorizedOAuthClient(clientId, context.selectedTenant.id);
 
     if (!client) {
       return reply.code(404).send({ message: "未找到 OAuth 应用" });
     }
 
-    const settings = await readOAuthSettings(context.selectedTenant.id);
+    const settings = await readOAuthSettingsForClient(client);
 
     return {
       client: toOAuthClient(client),
@@ -144,20 +146,17 @@ export function registerOAuthRoutes(app: FastifyInstance) {
   app.post("/api/oauth/authorize", async (request, reply) => {
     const context = await requireTenantContext(request, reply);
     const body = oauthAuthorizeSchema.parse(request.body);
-    const settings = await readOAuthSettings(context.selectedTenant.id);
-    if (!settings.enabled) {
-      return reply.code(403).send({ message: "当前校园墙未启用 OAuth 服务" });
-    }
-
-    const client = await prisma.oAuthClient.findFirst({
-      where: {
-        tenantId: context.selectedTenant.id,
-        clientId: body.clientId,
-      },
-    });
+    const client = await findAuthorizedOAuthClient(body.clientId, context.selectedTenant.id);
 
     if (!client || !client.enabled) {
       return reply.code(404).send({ message: "未找到 OAuth 应用" });
+    }
+
+    const settings = await readOAuthSettingsForClient(client);
+    if (!settings.enabled) {
+      return reply.code(403).send({
+        message: client.tenantId ? "当前校园墙未启用 OAuth 服务" : "平台级 OAuth 服务未启用",
+      });
     }
 
     if (body.responseType !== "code") {
@@ -175,7 +174,8 @@ export function registerOAuthRoutes(app: FastifyInstance) {
       return reply.code(400).send({ message: "应用未配置可用 scope" });
     }
 
-    const invalidScope = effectiveScopes.find((scope: string) => !allowedScopes.includes(scope));
+    const invalidScope = effectiveScopes.find((scope: string) => !allowedScopes.includes(scope))
+      ?? invalidScopeForClient(client, effectiveScopes);
     if (invalidScope) {
       return reply.code(400).send({ message: `不支持的 scope：${invalidScope}` });
     }
@@ -301,18 +301,24 @@ export function registerOAuthRoutes(app: FastifyInstance) {
         if (!tokenRequest.code_verifier) {
           return writeInvalidGrant(reply, "code_verifier is required");
         }
-        const currentSettings = await readOAuthSettings(authorizationCode.tenantId);
+        // PKCE 的 plain 是否放行跟随签发该 code 的层级设置（平台级/租户级）。
+        const currentSettings = await readOAuthSettingsForClient(client);
         if (!verifyPkceChallenge(tokenRequest.code_verifier, authorizationCode.codeChallenge, authorizationCode.codeChallengeMethod, currentSettings.allowPlainPkce)) {
           return writeInvalidGrant(reply, "invalid code_verifier");
         }
       }
 
-      await prisma.oAuthAuthorizationCode.update({
-        where: { id: authorizationCode.id },
+      // 条件更新保证授权码只能被消费一次：并发换 token 时只有一个请求能把
+      // consumedAt 从 null 改成时间戳，另一个 count=0 直接判 invalid_grant。
+      const consumed = await prisma.oAuthAuthorizationCode.updateMany({
+        where: { id: authorizationCode.id, consumedAt: null },
         data: { consumedAt: new Date() },
       });
+      if (consumed.count === 0) {
+        return writeInvalidGrant(reply, "invalid authorization code");
+      }
 
-      const settings = await readOAuthSettings(authorizationCode.tenantId);
+      const settings = await readOAuthSettingsForClient(client);
       const tokens = await issueOAuthTokenPair({
         tenantId: authorizationCode.tenantId,
         clientId: client.id,
@@ -360,7 +366,7 @@ export function registerOAuthRoutes(app: FastifyInstance) {
       },
     });
 
-    const settings = await readOAuthSettings(tokenRecord.tenantId);
+    const settings = await readOAuthSettingsForClient(client);
     const tokens = await issueOAuthTokenPair({
       tenantId: tokenRecord.tenantId,
       clientId: client.id,
@@ -390,7 +396,23 @@ export function registerOAuthRoutes(app: FastifyInstance) {
     });
 
     const scopes = parseScopeList(tokenRecord.scope);
-    const includeTenantClaims = scopes.includes("tenant");
+    const includeTenantClaims = scopes.includes("tenant") || scopes.includes("tenants");
+    const includeMembershipClaims = scopes.includes("tenants") && tokenRecord.client.tenantId === null;
+
+    // 平台级客户端可以拿到「授权发生的校园墙」+ 该账号加入的全部校园墙及墙内角色，
+    // 让外部系统按墙区分权限；租户级客户端保持原有返回，不额外暴露其它墙。
+    const memberships = includeMembershipClaims
+      ? (await prisma.tenantMembership.findMany({
+          where: { userId: tokenRecord.userId, tenant: { status: "active" } },
+          include: { tenant: { select: { id: true, name: true, slug: true } } },
+          orderBy: { createdAt: "asc" },
+        })).map((membership) => ({
+          tenant_id: membership.tenant.id,
+          tenant_name: membership.tenant.name,
+          tenant_slug: membership.tenant.slug,
+          role: membership.role,
+        }))
+      : undefined;
 
     return {
       sub: tokenRecord.user.id,
@@ -403,6 +425,10 @@ export function registerOAuthRoutes(app: FastifyInstance) {
             tenant_slug: tokenRecord.tenant.slug,
           }
         : {}),
+      ...(memberships ? { memberships } : {}),
+      ...(tokenRecord.client.tenantId === null
+        ? { authorized_tenant_id: tokenRecord.tenant.id, client_level: "platform" as const }
+        : { client_level: "tenant" as const }),
       scope: tokenRecord.scope,
       client_id: tokenRecord.client.clientId,
     };
@@ -423,7 +449,9 @@ export function registerOAuthRoutes(app: FastifyInstance) {
     }
 
     const token = await findOAuthAccessToken(body.data.token);
-    if (!token) {
+    // introspect 只能查自己签发的 token：跨 client 查询会把别人的 sub/用户名/所属墙
+    // 泄漏给任意注册客户端，RFC 7662 也不要求跨 client 可见。
+    if (!token || token.clientId !== client.id) {
       return { active: false };
     }
 
@@ -470,7 +498,7 @@ export function registerOAuthRoutes(app: FastifyInstance) {
   app.get("/api/admin/oauth/settings", async (request, reply) => {
     const context = await requireTenantRole(request, reply, "admin");
     return {
-      settings: await readOAuthSettings(context.selectedTenant.id),
+      settings: await readTenantOAuthSettings(context.selectedTenant.id),
     };
   });
 
@@ -482,7 +510,7 @@ export function registerOAuthRoutes(app: FastifyInstance) {
       where: {
         tenantId_key: {
           tenantId: context.selectedTenant.id,
-          key: oauthSettingsKey,
+          key: tenantOAuthSettingsKey,
         },
       },
       update: {
@@ -490,7 +518,7 @@ export function registerOAuthRoutes(app: FastifyInstance) {
       },
       create: {
         tenantId: context.selectedTenant.id,
-        key: oauthSettingsKey,
+        key: tenantOAuthSettingsKey,
         value: body,
       },
     });
@@ -678,7 +706,7 @@ export function registerOAuthRoutes(app: FastifyInstance) {
 
 function toOAuthClient(client: {
   id: string;
-  tenantId: string;
+  tenantId: string | null;
   clientId: string;
   name: string;
   description: string | null;
@@ -692,6 +720,7 @@ function toOAuthClient(client: {
   return {
     id: client.id,
     tenantId: client.tenantId,
+    level: client.tenantId ? ("tenant" as const) : ("platform" as const),
     clientId: client.clientId,
     name: client.name,
     description: client.description,
@@ -704,18 +733,27 @@ function toOAuthClient(client: {
   };
 }
 
-async function readOAuthSettings(tenantId: string) {
-  const record = await prisma.tenantMetadata.findUnique({
+/**
+ * 找当前用户在该校园墙下可以发起授权的 OAuth 客户端。
+ *
+ * 平台级客户端（tenantId 为空）在所有校园墙都能授权；租户级客户端只在自己所属的
+ * 墙里可见。两者按同一个 clientId 全局唯一，因此先精确查再判层级。
+ */
+async function findAuthorizedOAuthClient(clientId: string, currentTenantId: string) {
+  return prisma.oAuthClient.findFirst({
     where: {
-      tenantId_key: {
-        tenantId,
-        key: oauthSettingsKey,
-      },
+      clientId,
+      OR: [{ tenantId: currentTenantId }, { tenantId: null }],
     },
   });
-
-  return normalizeOAuthServerSettings(record?.value);
 }
+
+/** 按客户端层级校验申请的 scope，避免租户级应用顺手拿到平台级的「全部墙」权限。 */
+function invalidScopeForClient(client: { tenantId: string | null }, scopes: string[]) {
+  const allowed = client.tenantId === null ? platformOAuthScopes : tenantOAuthScopes;
+  return scopes.find((scope) => !(allowed as readonly string[]).includes(scope));
+}
+
 
 async function issueOAuthTokenPair({
   tenantId,

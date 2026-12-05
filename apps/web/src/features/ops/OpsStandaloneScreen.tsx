@@ -6,12 +6,15 @@ import { OpsPanel } from "./OpsPanel";
 
 export function OpsStandaloneScreen({
   me,
+  multiTenant,
   onBackToTenants,
   onTenantCreated,
   onEnterTenant,
   onLogout,
 }: {
   me: AuthenticatedMe;
+  /** 单墙部署下不展示平台级能力（跨墙 OAuth 等）。 */
+  multiTenant?: boolean;
   onBackToTenants?: () => void;
   onTenantCreated?: (() => Promise<void>) | undefined;
   onEnterTenant?: ((tenantId: string) => Promise<void>) | undefined;
@@ -43,7 +46,14 @@ export function OpsStandaloneScreen({
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-5">
         <div className="mx-auto max-w-[1480px]">
-          <OpsPanel currentUserId={me.user.id} mode={mode} onTenantCreated={onTenantCreated} onEnterTenant={onEnterTenant} />
+          <OpsPanel
+            currentUserId={me.user.id}
+            mode={mode}
+            multiTenant={multiTenant ?? true}
+            canEditPlatformOAuth={me.user.systemRole === "system_operator"}
+            onTenantCreated={onTenantCreated}
+            onEnterTenant={onEnterTenant}
+          />
         </div>
       </div>
     </main>

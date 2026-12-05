@@ -32,6 +32,7 @@ import {
   buildMembershipRoleChangeConfirmation,
 } from "./membership-removal-confirmation";
 import { buildOverviewTenantNavigation } from "./overview-tenant-navigation";
+import { PlatformOAuthPanel } from "./PlatformOAuthPanel";
 import type { OpsSection } from "./ops-section";
 import { createLatestRequestGate } from "./latest-request-gate";
 import { summarizeTenantRuntime } from "./tenant-runtime-summary";
@@ -167,11 +168,17 @@ function createTenantFormState(existingSlugs?: ReadonlySet<string>) {
 export function OpsPanel({
   currentUserId,
   mode = "system",
+  multiTenant = true,
+  canEditPlatformOAuth = false,
   onTenantCreated,
   onEnterTenant,
 }: {
   currentUserId: string;
   mode?: OpsPanelMode;
+  /** 多租户运营形态才有多墙能力（平台级 OAuth 等）；单墙部署下隐藏。 */
+  multiTenant?: boolean;
+  /** 平台级 OAuth 配置只允许系统运维改；运营管理员只能查看。 */
+  canEditPlatformOAuth?: boolean;
   onTenantCreated?: (() => Promise<void>) | undefined;
   onEnterTenant?: ((tenantId: string) => Promise<void>) | undefined;
 }) {
@@ -520,7 +527,7 @@ export function OpsPanel({
     if (!isSystemMode && activeSection === "feedback") {
       setActiveSection("overview");
     }
-  }, [activeSection, isSystemMode]);
+  }, [activeSection, isSystemMode, multiTenant]);
 
   useEffect(() => {
     if (activeSection !== "feedback" || !isSystemMode) return;
@@ -1398,7 +1405,8 @@ ${impact}`)) {
           ) : null}
 
           {activeSection === "platform" && isSystemMode ? (
-            <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(300px,0.65fr)_minmax(0,1.35fr)]">
+            <div className="grid min-w-0 gap-4">
+              <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(300px,0.65fr)_minmax(0,1.35fr)]">
               <Card className="h-fit rounded-lg">
                 <CardContent className="p-4">
                   <div className="flex items-center gap-2 font-bold text-slate-950">
@@ -1430,6 +1438,8 @@ ${impact}`)) {
                 onGrant={grantOperationsAdminTenant}
                 onRevoke={revokeOperationsAdminTenant}
               />
+              </div>
+              {multiTenant ? <PlatformOAuthPanel canEdit={canEditPlatformOAuth} /> : null}
             </div>
           ) : null}
         </section>

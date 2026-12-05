@@ -9,6 +9,20 @@ Campux 可以作为 OAuth2 授权服务，让外部系统使用 Campux 账号登
 
 本文说明外部应用里应该填写哪些 OAuth 链接，以及这些链接和参数从哪里来。
 
+## 两个层级：租户级与平台级
+
+Campux 提供两个层级的 OAuth 客户端，按「要不要跨校园墙」来选：
+
+| 层级 | 在哪里创建 | 授权范围 | 适用场景 |
+| --- | --- | --- | --- |
+| 租户级 | 校园墙后台 → 管理 → OAuth 服务 | 只能在该校园墙内授权 | 只服务单个墙的校内工具 |
+| 平台级 | 运维面板 → 平台设置 → OAuth 服务 | 任意校园墙都能发起授权 | 需要统一识别用户所属墙与墙内角色 |
+
+平台级能力只在多租户运营形态（deploy mode = `multi`）下提供；单墙自用部署里没有「跨墙」概念，相关接口会返回 404，面板也不显示。
+
+两层级的设置结构完全相同（授权码有效期、Token 有效期、PKCE 等），但互相独立：租户级设置存在该校园墙的元数据里，平台级设置存在系统设置里，改一边不影响另一边。
+
+
 ## 基础地址
 
 以下示例假设 Campux 部署在：
@@ -104,6 +118,9 @@ Campux 支持的 scope：
 
 - `profile`：基础用户信息。
 - `tenant`：当前校园墙信息。
+- `tenants`：该账号加入的全部校园墙及墙内角色（仅平台级应用可申请）。
+
+平台级应用在运维面板创建，租户级应用在校园墙后台创建。平台级应用可以使用额外的 `tenants` scope；租户级应用申请 `tenants` 会被直接拒绝。
 
 如果客户端支持 PKCE，建议启用 `S256`。Campux 默认要求 PKCE，不建议使用 `plain`，除非你明确在服务端设置里允许。
 
@@ -205,6 +222,28 @@ token scope 含 `profile tenant` 时额外返回校园墙字段：
 }
 ```
 
+平台级应用申请 `tenants` scope 时，会额外返回该账号加入的全部校园墙及墙内角色，
+以及本次授权发生的校园墙。外部系统据此按墙区分权限：
+
+```json
+{
+  "sub": "user_id",
+  "name": "123456789",
+  "username": "张三",
+  "tenant_id": "tenant_id",
+  "tenant_name": "示例校园墙",
+  "tenant_slug": "example",
+  "memberships": [
+    { "tenant_id": "t1", "tenant_name": "示例校园墙", "tenant_slug": "example", "role": "admin" },
+    { "tenant_id": "t2", "tenant_name": "另一个校园墙", "tenant_slug": "other", "role": "reviewer" }
+  ],
+  "authorized_tenant_id": "tenant_id",
+  "client_level": "platform",
+  "scope": "profile tenant tenants",
+  "client_id": "CLIENT_ID"
+}
+```
+
 字段说明：
 
 | 字段 | 说明 |
@@ -215,8 +254,14 @@ token scope 含 `profile tenant` 时额外返回校园墙字段：
 | `tenant_id` | 当前授权所属校园墙 ID（仅当 token 含 `tenant` scope） |
 | `tenant_name` | 当前授权所属校园墙名称（仅当 token 含 `tenant` scope） |
 | `tenant_slug` | 当前授权所属校园墙 slug（仅当 token 含 `tenant` scope） |
+| `memberships` | 该账号加入的全部（运行中）校园墙及墙内角色；仅平台级应用 + `tenants` scope 返回 |
+| `authorized_tenant_id` | 本次授权是在哪个校园墙发起的；仅平台级应用返回 |
+| `client_level` | `platform` 或 `tenant`，标明签发这个 token 的客户端层级 |
 | `scope` | 本次 token 实际拥有的 scope |
 | `client_id` | 本次授权使用的 OAuth Client ID |
+
+`memberships[].role` 取值与墙内身份一致：`submitter`（用户）、`broadcaster`（广播员）、
+`reviewer`（审核员）、`admin`（管理员）。已暂停或归档的墙不会出现在 `memberships` 里。
 
 ## 刷新和撤销 Token
 

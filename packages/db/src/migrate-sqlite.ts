@@ -32,6 +32,7 @@ const POST_PENDING_TAGS_MIGRATION_NAME = "20261004000000_add_pending_tags";
 const MANUAL_PUBLISH_RECORD_MIGRATION_NAME = "20261122150000_add_manual_publish_record";
 const EMAIL_VERIFY_USER_MERGE_MIGRATION_NAME = "20261122170000_add_email_verification_and_user_merge";
 const MERGE_PROMPT_DISMISSED_MIGRATION_NAME = "20261128170000_add_merge_prompt_dismissed";
+const PLATFORM_OAUTH_CLIENT_MIGRATION_NAME = "20261205180000_platform_level_oauth_clients";
 const AUTO_MODERATION_SCHEDULE_MIGRATION_NAME = "20261024120000_ai_auto_moderation_schedule_quota";
 const PRIVATE_FORWARD_GROUP_MIGRATION_NAME = "20261029120000_add_private_forward_group";
 const TENANT_PUBLISH_QUOTA_MIGRATION_NAME = "20261027120000_durable_tenant_publish_quota_reservations";
@@ -1281,6 +1282,110 @@ function applyPlatformFeedbackSqliteMigration(
   logger.info({ migration: PLATFORM_FEEDBACK_MIGRATION_NAME }, "sqlite incremental migration applied");
 }
 
+function applyPlatformLevelOAuthClientSqliteMigration(
+  db: Database,
+  doneNames: Set<string>,
+  applied: string[],
+  skipped: string[],
+  logger: SqliteMigrateLogger,
+): void {
+  const clientTable = db
+    .query(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'OAuthClient'`)
+    .get() as { sql: string } | null;
+  // 全新 baseline 已把 tenantId 建成可空，本迁移只服务「已存在的老库」。
+  if (!clientTable) return;
+
+  if (doneNames.has(PLATFORM_OAUTH_CLIENT_MIGRATION_NAME)) {
+    skipped.push(PLATFORM_OAUTH_CLIENT_MIGRATION_NAME);
+    return;
+  }
+
+  const tenantIdColumn = db
+    .query(`SELECT "notnull" AS is_not_null FROM pragma_table_info('OAuthClient') WHERE name = 'tenantId'`)
+    .get() as { is_not_null: number } | null;
+  const alreadyNullable = tenantIdColumn !== null && tenantIdColumn.is_not_null === 0;
+
+  logger.info({ migration: PLATFORM_OAUTH_CLIENT_MIGRATION_NAME }, "applying sqlite incremental migration");
+  // 改列可空必须重建表：SQLite 没有 ALTER COLUMN。重建期间外键随之失效，
+  // 所以先关外键、在事务里重建，最后用 foreign_key_check 兜底。
+  if (alreadyNullable) {
+    db.exec("BEGIN");
+    try {
+      db.run(
+        `INSERT INTO "_prisma_migrations"
+           ("id","checksum","migration_name","started_at","finished_at","applied_steps_count")
+         VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)`,
+        [randomUUID(), checksumOf("oauth-client-tenantId-nullable-present"), PLATFORM_OAUTH_CLIENT_MIGRATION_NAME],
+      );
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    doneNames.add(PLATFORM_OAUTH_CLIENT_MIGRATION_NAME);
+    applied.push(PLATFORM_OAUTH_CLIENT_MIGRATION_NAME);
+    logger.info({ migration: PLATFORM_OAUTH_CLIENT_MIGRATION_NAME }, "sqlite incremental migration applied");
+    return;
+  }
+
+  const schemaObjects = db
+    .query(
+      `SELECT type, name, sql FROM sqlite_master
+       WHERE tbl_name = 'OAuthClient' AND type IN ('index', 'trigger') AND sql IS NOT NULL
+       ORDER BY type, name`,
+    )
+    .all() as Array<{ type: string; name: string; sql: string }>;
+
+  const temporaryTable = "OAuthClient__platform_level_migration";
+  // 只把 tenantId 的 NOT NULL 去掉，其余列定义沿用现有 DDL（可能含后续新增列）。
+  const createSql = clientTable.sql
+    .replace(/^CREATE TABLE\s+"?OAuthClient"?/i, `CREATE TABLE ${quoteIdentifier(temporaryTable)}`)
+    .replace(/"tenantId"\s+TEXT\s+NOT NULL/i, `"tenantId" TEXT`);
+  if (createSql === clientTable.sql || !/"tenantId"\s+TEXT\s*,/i.test(createSql)) {
+    throw new Error("could not rewrite OAuthClient tenantId as nullable");
+  }
+
+  db.exec("PRAGMA foreign_keys=OFF");
+  db.exec("BEGIN");
+  try {
+    const columns = (
+      db.query(`SELECT name FROM pragma_table_info('OAuthClient') ORDER BY cid`).all() as Array<{ name: string }>
+    ).map((row) => quoteIdentifier(row.name));
+    const columnList = columns.join(", ");
+
+    db.exec(createSql);
+    db.exec(
+      `INSERT INTO ${quoteIdentifier(temporaryTable)} (${columnList}) SELECT ${columnList} FROM "OAuthClient"`,
+    );
+    db.exec(`DROP TABLE "OAuthClient"`);
+    db.exec(`ALTER TABLE ${quoteIdentifier(temporaryTable)} RENAME TO "OAuthClient"`);
+    for (const schemaObject of schemaObjects) {
+      db.exec(schemaObject.sql);
+    }
+
+    const violations = db.query("PRAGMA foreign_key_check").all();
+    if (violations.length > 0) {
+      throw new Error(`sqlite migration introduced ${violations.length} foreign-key violation(s)`);
+    }
+    db.run(
+      `INSERT INTO "_prisma_migrations"
+         ("id","checksum","migration_name","started_at","finished_at","applied_steps_count")
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)`,
+      [randomUUID(), checksumOf("ALTER TABLE \"OAuthClient\" ALTER COLUMN \"tenantId\" DROP NOT NULL"), PLATFORM_OAUTH_CLIENT_MIGRATION_NAME],
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  } finally {
+    db.exec("PRAGMA foreign_keys=ON");
+  }
+
+  doneNames.add(PLATFORM_OAUTH_CLIENT_MIGRATION_NAME);
+  applied.push(PLATFORM_OAUTH_CLIENT_MIGRATION_NAME);
+  logger.info({ migration: PLATFORM_OAUTH_CLIENT_MIGRATION_NAME }, "sqlite incremental migration applied");
+}
+
 export function applySqliteBaseline(
   baselineSql: string,
   databaseUrl: string,
@@ -1339,7 +1444,7 @@ export function applySqliteBaseline(
       // When the baseline was just applied fresh, the incremental migrations
       // are already embedded in the baseline schema. Record them as done so
       // they are skipped below.
-      for (const name of [FIRST_PRIVATE_MESSAGE_MIGRATION_NAME, LAST_PUBLISH_STARTED_AT_MIGRATION_NAME, REVIEW_QUEUE_REMINDER_AT_ALL_MIGRATION_NAME, VOTING_CAMPAIGNS_MIGRATION_NAME, CAMPAIGN_ADMIN_ONLY_MIGRATION_NAME, BROADCAST_NOTIFICATIONS_MIGRATION_NAME, TENANT_FEEDBACK_MIGRATION_NAME, TENANT_FEEDBACK_MESSAGES_MIGRATION_NAME, PLATFORM_FEEDBACK_MIGRATION_NAME, USER_GRADUATION_MIGRATION_NAME, POST_PENDING_TAGS_MIGRATION_NAME, MANUAL_PUBLISH_RECORD_MIGRATION_NAME, EMAIL_VERIFY_USER_MERGE_MIGRATION_NAME, MERGE_PROMPT_DISMISSED_MIGRATION_NAME, TENANT_PUBLISH_QUOTA_MIGRATION_NAME, SCHOOL_RELATIONS_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTIONS_MIGRATION_NAME, SCHOOL_ENTITY_ALIASES_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTION_CURSOR_MIGRATION_NAME]) {
+      for (const name of [FIRST_PRIVATE_MESSAGE_MIGRATION_NAME, LAST_PUBLISH_STARTED_AT_MIGRATION_NAME, REVIEW_QUEUE_REMINDER_AT_ALL_MIGRATION_NAME, VOTING_CAMPAIGNS_MIGRATION_NAME, CAMPAIGN_ADMIN_ONLY_MIGRATION_NAME, BROADCAST_NOTIFICATIONS_MIGRATION_NAME, TENANT_FEEDBACK_MIGRATION_NAME, TENANT_FEEDBACK_MESSAGES_MIGRATION_NAME, PLATFORM_FEEDBACK_MIGRATION_NAME, USER_GRADUATION_MIGRATION_NAME, POST_PENDING_TAGS_MIGRATION_NAME, MANUAL_PUBLISH_RECORD_MIGRATION_NAME, EMAIL_VERIFY_USER_MERGE_MIGRATION_NAME, MERGE_PROMPT_DISMISSED_MIGRATION_NAME, PLATFORM_OAUTH_CLIENT_MIGRATION_NAME, TENANT_PUBLISH_QUOTA_MIGRATION_NAME, SCHOOL_RELATIONS_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTIONS_MIGRATION_NAME, SCHOOL_ENTITY_ALIASES_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTION_CURSOR_MIGRATION_NAME]) {
         if (!doneNames.has(name)) {
           doneNames.add(name);
           skipped.push(name);
@@ -1375,6 +1480,7 @@ export function applySqliteBaseline(
     applySchoolRelationExtractionsSqliteMigration(db, doneNames, applied, skipped, logger);
     applySchoolEntityAliasesSqliteMigration(db, doneNames, applied, skipped, logger);
     applySchoolRelationExtractionCursorSqliteMigration(db, doneNames, applied, skipped, logger);
+    applyPlatformLevelOAuthClientSqliteMigration(db, doneNames, applied, skipped, logger);
     return { applied, skipped };
   } finally {
     db.close();

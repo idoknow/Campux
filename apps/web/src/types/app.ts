@@ -18,7 +18,9 @@ export type OAuthServerSettings = {
 
 export type OAuthClientItem = {
   id: string;
-  tenantId: string;
+  tenantId: string | null;
+  /** 客户端层级：租户级只能在自己的墙授权；平台级可在任意墙授权并读取多墙信息。 */
+  level: "tenant" | "platform";
   clientId: string;
   name: string;
   description: string | null;
@@ -47,6 +49,30 @@ export type OAuthAuthorizeClientResponse = {
 
 export type OAuthClientSettingsResponse = {
   settings: OAuthServerSettings;
+};
+
+/** 平台级 OAuth 客户端：带活跃 token 数，运维面板用来判断谁在用。 */
+export type PlatformOAuthClientItem = OAuthClientItem & {
+  level: "platform";
+  activeTokenCount: number;
+};
+
+/** 一条平台级授权记录：谁在哪个墙授权了哪个应用。 */
+export type PlatformOAuthGrantItem = {
+  id: string;
+  clientId: string;
+  clientName: string;
+  userId: string;
+  qqUin: string;
+  displayName: string | null;
+  tenantId: string;
+  tenantName: string;
+  tenantSlug: string;
+  scope: string;
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt: string | null;
+  active: boolean;
 };
 
 export type Pagination = {

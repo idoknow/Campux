@@ -167,7 +167,7 @@ CREATE TABLE "TenantMetadata" (
 -- CreateTable
 CREATE TABLE "OAuthClient" (
     "id" TEXT NOT NULL PRIMARY KEY,
-    "tenantId" TEXT NOT NULL,
+    "tenantId" TEXT,
     "clientId" TEXT NOT NULL,
     "clientSecretHash" TEXT,
     "name" TEXT NOT NULL,
