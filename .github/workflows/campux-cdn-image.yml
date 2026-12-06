@@ -43,15 +43,33 @@ jobs:
         run: |
           ref="${DISPATCH_SHA:-${INPUT_REF:-main}}"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          # 纯十六进制且长度 ≥7 视为 commit SHA（分支名也允许十六进制，所以只在
+          # 7-40 位全 hex 时才当 SHA —— 分支名带斜杠或字母超出 hex 不受影响）
+          if printf '%s' "$ref" | grep -qE '^[0-9a-f]{7,40}$'; then
+            echo "is_sha=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_sha=false" >> "$GITHUB_OUTPUT"
+          fi
           echo "构建 campux_cdn@$ref"
 
       - name: 检出 campux_cdn
         uses: actions/checkout@v4
         with:
           repository: idoknow/campux_cdn
-          ref: ${{ steps.src.outputs.ref }}
+          # 只有分支/标签能当 ref 用。传 commit SHA 时 checkout 会去 fetch
+          # refs/heads/<sha>，必然 404 —— 这种情况走默认分支再切到那个提交。
+          ref: ${{ steps.src.outputs.is_sha == 'true' && '' || steps.src.outputs.ref }}
+          # 要能 checkout 任意提交，就不能只取 depth=1（那个提交可能不在最近一次提交上）
+          fetch-depth: ${{ steps.src.outputs.is_sha == 'true' && 0 || 1 }}
           token: ${{ secrets.CAMPUX_CDN_REPO_TOKEN }}
           path: src
+
+      - name: 切到指定提交
+        if: steps.src.outputs.is_sha == 'true'
+        working-directory: src
+        run: |
+          git checkout --detach "${{ steps.src.outputs.ref }}"
+          git rev-parse HEAD
 
       - name: 记录提交
         id: meta
