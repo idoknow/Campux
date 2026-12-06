@@ -56,16 +56,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: idoknow/campux_cdn
-          # 只有分支/标签能当 ref 用。传 commit SHA 时 checkout 会去 fetch
-          # refs/heads/<sha>，必然 404 —— 这种情况走默认分支再切到那个提交。
-          ref: ${{ steps.src.outputs.is_sha == 'true' && '' || steps.src.outputs.ref }}
-          # 要能 checkout 任意提交，就不能只取 depth=1（那个提交可能不在最近一次提交上）
-          fetch-depth: ${{ steps.src.outputs.is_sha == 'true' && 0 || 1 }}
+          # 不传 ref：传 commit SHA 时 checkout 会去 fetch refs/heads/<sha>，必然 404。
+          # 分支/标签和 SHA 两种都先取默认分支的完整历史，再显式切过去。
+          fetch-depth: 0
           token: ${{ secrets.CAMPUX_CDN_REPO_TOKEN }}
           path: src
 
-      - name: 切到指定提交
-        if: steps.src.outputs.is_sha == 'true'
+      - name: 切到指定版本
         working-directory: src
         run: |
           git checkout --detach "${{ steps.src.outputs.ref }}"
