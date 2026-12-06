@@ -1,0 +1,103 @@
+# 构建并发布 campux_cdn 镜像。
+#
+# 为什么放在 campux 仓库而不是 campux_cdn：
+#   campux 是公开仓库，GitHub 托管 runner 免费且不计配额；
+#   campux_cdn 是私有仓库，它的 Actions 会消耗组织分钟数（现已因账单失败停跑）。
+#   把构建放在这里，等于借用 campux 的免费 runner 产出 campux_cdn 的镜像。
+#
+# 为什么推 Docker Hub 而不是 GHCR：
+#   campux 自己的服务就是 rockchin/* 的公开 Docker Hub 镜像，集群拉取不需要
+#   imagePullSecrets。沿用同一套凭据（DOCKER_HUB_USERNAME/PASSWORD 已在本仓库
+#   配置），不引入新的 registry 依赖。
+#
+# 需要额外配置一个 secret：CAMPUX_CDN_REPO_TOKEN
+#   一个能读取 idoknow/campux_cdn 的 fine-grained PAT（Contents: Read）。
+#   用 campux 自己的 GITHUB_TOKEN 读不到私有仓库，必须用 PAT。
+name: Campux CDN Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "campux_cdn 的分支或 commit"
+        required: false
+        default: "main"
+  # 由 campux_cdn 仓库通过 repository_dispatch 触发
+  repository_dispatch:
+    types: [campux-cdn-build]
+
+concurrency:
+  group: campux-cdn-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Push
+    runs-on: ubuntu-latest
+    steps:
+      - name: 解析来源版本
+        id: src
+        env:
+          DISPATCH_SHA: ${{ github.event.client_payload.sha }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
+        run: |
+          ref="${DISPATCH_SHA:-${INPUT_REF:-main}}"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "构建 campux_cdn@$ref"
+
+      - name: 检出 campux_cdn
+        uses: actions/checkout@v4
+        with:
+          repository: idoknow/campux_cdn
+          ref: ${{ steps.src.outputs.ref }}
+          token: ${{ secrets.CAMPUX_CDN_REPO_TOKEN }}
+          path: src
+
+      - name: 记录提交
+        id: meta
+        run: |
+          cd src
+          sha="$(git rev-parse HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha:0:12}" >> "$GITHUB_OUTPUT"
+          echo "源提交: $sha"
+
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=moby/buildkit:latest
+            network=host
+          buildkitd-flags: --debug
+
+      - name: 登录 Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_PASSWORD }}
+
+      - name: 构建并推送
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: src
+          push: true
+          tags: |
+            rockchin/campux-cdn:main
+            rockchin/campux-cdn:sha-${{ steps.meta.outputs.short }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/idoknow/campux_cdn
+            org.opencontainers.image.revision=${{ steps.meta.outputs.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: 结果
+        run: |
+          {
+            echo "### campux_cdn 镜像已发布"
+            echo ""
+            echo "源提交: \`${{ steps.meta.outputs.sha }}\`"
+            echo ""
+            echo '```'
+            echo "rockchin/campux-cdn@${{ steps.build.outputs.digest }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
