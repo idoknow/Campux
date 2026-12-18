@@ -1,9 +1,16 @@
+import { randomUUID } from "node:crypto";
+
 import { escapeCqCode, formatReviewQueueReminderMessages, reviewQueueDefaultDisplayLimit, type ReviewQueueItem } from "../lib/bot-messages";
 import type { prisma as prismaClient } from "../lib/prisma";
 import { tenantRuntimeRelationFilter } from "../lib/tenant-runtime";
 
 export const reviewQueueDisplayLimit = reviewQueueDefaultDisplayLimit;
 export const reviewQueueReminderIntervalMs = 5 * 60 * 1000;
+/**
+ * 认领租期：超过这个时间仍没发送成功（进程崩溃或发送卡死），下一轮扫描可以接管这条认领，
+ * 避免「认领后崩溃」把提醒永久卡死。租期短于 5 分钟扫描周期，下一轮即可恢复。
+ */
+export const reviewQueueReminderClaimTtlMs = 2 * 60 * 1000;
 
 export type ReviewQueueBot = {
   id: string;
@@ -19,8 +26,9 @@ export type ReviewQueueReminder = {
   items: Array<ReviewQueueItem & { id: string }>;
   hiddenCount: number;
   postIds: string[];
-  priorSentAtById: Map<string, Date | null>;
   messageChunks: unknown[];
+  /** 本次认领写入的唯一 token：提交/释放时用它确认「这条认领仍属于本扫描」。 */
+  claimToken: string;
 };
 
 type PostForReviewQueue = {
@@ -91,10 +99,20 @@ export function reviewQueueReminderDueAt(
   return new Date(base.getTime() + thresholdHours * 60 * 60 * 1000);
 }
 
+/**
+ * 收集到期稿件并**立即原子认领**（发送前）：
+ * - 到期：`(reviewQueueReminderSentAt ?? createdAt) + 阈值 <= now`，且当前没有被他人持有认领
+ *   （认领为空，或认领时间早于租期起点，可接管）。
+ * - 认领：逐条 compare-and-set（仍待审 + 上次提醒时间未变 + 可认领），写入独立的
+ *   `reviewQueueReminderClaimedAt + reviewQueueReminderClaimToken`，不碰 `reviewQueueReminderSentAt`。
+ *   因此「认领后进程崩溃」不会被当成已发送，超过租期后下一轮扫描可以接管重发。
+ * - 只把认领成功且回读 token 匹配的稿件组成 reminders 返回；并发实例抢同一条时只有一个能认领成功。
+ */
 export async function collectOverdueReviewReminders(
   prisma: typeof prismaClient,
   now = new Date(),
   limit = reviewQueueDisplayLimit,
+  claimTtlMs = reviewQueueReminderClaimTtlMs,
 ): Promise<ReviewQueueReminder[]> {
   const bots = await prisma.botAccount.findMany({
     where: {
@@ -123,6 +141,7 @@ export async function collectOverdueReviewReminders(
 
   const reminders: ReviewQueueReminder[] = [];
   const seenTenantIds = new Set<string>();
+  const claimExpiredBefore = new Date(now.getTime() - claimTtlMs);
   for (const bot of bots) {
     if (seenTenantIds.has(bot.tenantId)) {
       continue;
@@ -132,18 +151,25 @@ export async function collectOverdueReviewReminders(
     const thresholdHours = bot.reviewQueueReminderThresholdHours;
     const periodMs = thresholdHours * 60 * 60 * 1000;
     const overdueBefore = new Date(now.getTime() - periodMs);
-    // 到期条件下沉到查询：从未提醒的按 createdAt、已提醒的按上次提醒时间各自 + 阈值 <= now。
-    // 只取到期稿件本身，不把整条积压队列读进内存；排序按「有效到期时间」= COALESCE(上次提醒时间, 创建时间)，
-    // 两段分别取前 limit 条再归并排序截断，避免 null 排最后导致已提醒过的老稿件插队、新稿件永远轮不到。
     const overdueBase = {
       tenantId: bot.tenantId,
       status: "pending_approval" as const,
       tenant: tenantRuntimeRelationFilter,
     };
+    // 可认领：未认领，或认领已过期（进程崩溃后可恢复，不会永久卡住）。
+    const claimable = {
+      OR: [
+        { reviewQueueReminderClaimedAt: null },
+        { reviewQueueReminderClaimedAt: { lte: claimExpiredBefore } },
+      ],
+    };
+    // 到期条件下沉到查询；按「有效到期时间」= COALESCE(上次提醒时间, 创建时间) 排序，
+    // 两段分别取前 limit 条再归并排序截断，避免 null 排最后导致已提醒过的老稿件插队、新稿件永远轮不到。
     const [neverReminded, reminded] = await Promise.all([
       prisma.post.findMany({
         where: {
           ...overdueBase,
+          ...claimable,
           reviewQueueReminderSentAt: null,
           createdAt: {
             lte: overdueBefore,
@@ -162,6 +188,7 @@ export async function collectOverdueReviewReminders(
       prisma.post.findMany({
         where: {
           ...overdueBase,
+          ...claimable,
           reviewQueueReminderSentAt: {
             not: null,
             lte: overdueBefore,
@@ -189,36 +216,41 @@ export async function collectOverdueReviewReminders(
       continue;
     }
 
-    const totalOverdue = await prisma.post.count({
-      where: {
-        ...overdueBase,
-        OR: [
-          {
-            reviewQueueReminderSentAt: null,
-            createdAt: {
-              lte: overdueBefore,
-            },
-          },
-          {
-            reviewQueueReminderSentAt: {
-              not: null,
-              lte: overdueBefore,
-            },
-          },
-        ],
-      },
-    });
+    const token = randomUUID();
+    const claimedIds: string[] = [];
+    for (const candidate of candidates) {
+      // 逐条 compare-and-set：仍待审 + 上次提醒时间等于选择时观察到的值 + 可认领；
+      // 写入独立认领字段，不碰 reviewQueueReminderSentAt，避免被当成「已提醒」。
+      const result = await prisma.post.updateMany({
+        where: {
+          id: candidate.id,
+          status: "pending_approval",
+          reviewQueueReminderSentAt: candidate.reviewQueueReminderSentAt,
+          ...claimable,
+          tenant: tenantRuntimeRelationFilter,
+        },
+        data: {
+          reviewQueueReminderClaimedAt: now,
+          reviewQueueReminderClaimToken: token,
+        },
+      });
+      if (result.count === 1) {
+        claimedIds.push(candidate.id);
+      }
+    }
+    if (claimedIds.length === 0) {
+      continue;
+    }
 
-    // 收集阶段只读不写：发送成功后才由 recordReviewQueueReminderSent 落库，
-    // 这样发送失败时稿件保持到期状态，下一轮扫描（5 分钟）会重试，不会静默吞掉一次催审。
-    const orderedIds = candidates.map((candidate) => candidate.id);
+    // 回读按自己的 token 过滤：只拿本轮真正认领到的稿件（并发实例不会互相串）。
     const posts = await prisma.post.findMany({
       where: {
         id: {
-          in: orderedIds,
+          in: claimedIds,
         },
         tenantId: bot.tenantId,
         status: "pending_approval",
+        reviewQueueReminderClaimToken: token,
         tenant: tenantRuntimeRelationFilter,
       },
       include: {
@@ -229,7 +261,7 @@ export async function collectOverdueReviewReminders(
       continue;
     }
     const postById = new Map(posts.map((post) => [post.id, post]));
-    const orderedPosts = orderedIds
+    const orderedPosts = claimedIds
       .map((id) => postById.get(id))
       .filter((post): post is NonNullable<typeof post> => Boolean(post));
     if (orderedPosts.length === 0) {
@@ -237,7 +269,7 @@ export async function collectOverdueReviewReminders(
     }
 
     const items = orderedPosts.map(toReviewQueueItem);
-    const hiddenCount = Math.max(0, totalOverdue - items.length);
+    const hiddenCount = Math.max(0, claimedIds.length - items.length);
     reminders.push({
       bot: {
         id: bot.id,
@@ -250,51 +282,68 @@ export async function collectOverdueReviewReminders(
       items,
       hiddenCount,
       postIds: orderedPosts.map((post) => post.id),
-      priorSentAtById: new Map(orderedPosts.map((post) => [post.id, post.reviewQueueReminderSentAt])),
       messageChunks: buildReviewQueueReminderMessages(items, thresholdHours, now, hiddenCount, undefined, bot.reviewQueueReminderAtAll),
+      claimToken: token,
     });
   }
   return reminders;
 }
 
 /**
- * 记录本次提醒：按「上次提醒时间」分组批量 compare-and-set，只有条件仍匹配上一轮的稿件才写入。
- * 调用方必须在群消息发送成功后才调用，发送失败则保持原状态，下一轮扫描会重试。
+ * 发送成功：写入真正的提醒时间（`reviewQueueReminderSentAt = sentAt`）并清空认领。
+ * 条件带 token：只有「这条认领仍属于本扫描」的稿件才写入，避免超租期被接管/并发后误写。
+ * 调用方必须逐条独立调用（单条失败不影响其他条目提交/释放）。
  */
-export async function recordReviewQueueReminderSent(
+export async function commitReviewQueueReminderSent(
   prisma: typeof prismaClient,
-  reminders: ReviewQueueReminder[],
+  reminder: ReviewQueueReminder,
   sentAt: Date,
 ) {
-  let total = 0;
-  for (const reminder of reminders) {
-    const groups = new Map<string | null, string[]>();
-    for (const postId of reminder.postIds) {
-      const prior = reminder.priorSentAtById.get(postId) ?? null;
-      const key = prior ? prior.toISOString() : null;
-      const list = groups.get(key) ?? [];
-      list.push(postId);
-      groups.set(key, list);
-    }
-    for (const [key, ids] of groups) {
-      const expected = key === null ? null : new Date(key);
-      const result = await prisma.post.updateMany({
-        where: {
-          id: {
-            in: ids,
-          },
-          status: "pending_approval",
-          reviewQueueReminderSentAt: expected,
-          tenant: tenantRuntimeRelationFilter,
-        },
-        data: {
-          reviewQueueReminderSentAt: sentAt,
-        },
-      });
-      total += result.count;
-    }
+  if (reminder.postIds.length === 0) {
+    return { count: 0 };
   }
-  return { count: total };
+  return prisma.post.updateMany({
+    where: {
+      id: {
+        in: reminder.postIds,
+      },
+      status: "pending_approval",
+      reviewQueueReminderClaimToken: reminder.claimToken,
+      tenant: tenantRuntimeRelationFilter,
+    },
+    data: {
+      reviewQueueReminderSentAt: sentAt,
+      reviewQueueReminderClaimedAt: null,
+      reviewQueueReminderClaimToken: null,
+    },
+  });
+}
+
+/**
+ * 发送失败：只清空本扫描 token 名下的认领，恢复为「到期可重试」；不影响已写入的 sent 时间或别人的认领。
+ * 同样逐条独立调用，单条失败不会阻断其他条目释放。
+ */
+export async function releaseReviewQueueReminderClaim(
+  prisma: typeof prismaClient,
+  reminder: ReviewQueueReminder,
+) {
+  if (reminder.postIds.length === 0) {
+    return { count: 0 };
+  }
+  return prisma.post.updateMany({
+    where: {
+      id: {
+        in: reminder.postIds,
+      },
+      status: "pending_approval",
+      reviewQueueReminderClaimToken: reminder.claimToken,
+      tenant: tenantRuntimeRelationFilter,
+    },
+    data: {
+      reviewQueueReminderClaimedAt: null,
+      reviewQueueReminderClaimToken: null,
+    },
+  });
 }
 
 export async function markReviewQueueReminderSent(prisma: typeof prismaClient, postIds: string[], sentAt = new Date()) {
@@ -318,7 +367,8 @@ export async function markReviewQueueReminderSent(prisma: typeof prismaClient, p
 
 /**
  * 组装催审消息段。未开启 @全体成员 时发纯文本字符串（OneBot 会解析 CQ 码，所以整段转义）；
- * 开启时用数组段：显式 text 段是字面值、不解析 CQ 码，保持原文不转义，只有第一条分片带 @。
+ * 开启时用数组段：显式 text 段是字面值、不解析 CQ 码，保持原文不转义，只有第一条分片带 @；
+ * 后续纯字符串分片同样转义（OneBot 会把它们当 CQ 码解析）。
  */
 export function buildReviewQueueReminderMessages(items: ReviewQueueItem[], thresholdHours: number, now = new Date(), hiddenCount = 0, maxChars?: number, atAll = false) {
   const texts = formatReviewQueueReminderMessages(items, thresholdHours, now, hiddenCount, maxChars);
@@ -327,7 +377,7 @@ export function buildReviewQueueReminderMessages(items: ReviewQueueItem[], thres
   }
   return texts.map((text, index) => {
     if (index > 0) {
-      return text;
+      return escapeCqCode(text);
     }
     return [
       { type: "at", data: { qq: "all" } },
