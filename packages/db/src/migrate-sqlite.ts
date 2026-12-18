@@ -96,6 +96,72 @@ function quoteIdentifier(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
 }
 
+function applyReviewQueueReminderClaimSqliteMigration(
+  db: Database,
+  doneNames: Set<string>,
+  applied: string[],
+  skipped: string[],
+  logger: SqliteMigrateLogger,
+): void {
+  const postTable = db
+    .query(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'Post'`)
+    .get() as { present: number } | null;
+  if (!postTable) return;
+
+  if (doneNames.has(REVIEW_QUEUE_REMINDER_CLAIM_MIGRATION_NAME)) {
+    skipped.push(REVIEW_QUEUE_REMINDER_CLAIM_MIGRATION_NAME);
+    return;
+  }
+
+  const existingColumns = new Set(
+    (db.query(`SELECT name FROM pragma_table_info('Post')`).all() as Array<{ name: string }>).map((column) => column.name),
+  );
+
+  logger.info({ migration: REVIEW_QUEUE_REMINDER_CLAIM_MIGRATION_NAME }, "applying sqlite incremental migration");
+  db.exec("BEGIN");
+  try {
+    if (!existingColumns.has("reviewQueueReminderClaimedAt")) {
+      try {
+        db.exec(`ALTER TABLE "Post" ADD COLUMN "reviewQueueReminderClaimedAt" DATETIME`);
+      } catch (error) {
+        // 两个进程同时迁移时，另一个可能刚提交完；列已存在就不算失败。
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/duplicate column name/i.test(message)) throw error;
+      }
+    }
+    if (!existingColumns.has("reviewQueueReminderClaimToken")) {
+      try {
+        db.exec(`ALTER TABLE "Post" ADD COLUMN "reviewQueueReminderClaimToken" TEXT`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/duplicate column name/i.test(message)) throw error;
+      }
+    }
+    db.run(
+      `INSERT INTO "_prisma_migrations"
+         ("id","checksum","migration_name","started_at","finished_at","applied_steps_count")
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)`,
+      [
+        randomUUID(),
+        checksumOf(
+          `ALTER TABLE "Post" ADD COLUMN "reviewQueueReminderClaimedAt" DATETIME; ALTER TABLE "Post" ADD COLUMN "reviewQueueReminderClaimToken" TEXT`,
+        ),
+        REVIEW_QUEUE_REMINDER_CLAIM_MIGRATION_NAME,
+      ],
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+
+  doneNames.add(REVIEW_QUEUE_REMINDER_CLAIM_MIGRATION_NAME);
+  applied.push(REVIEW_QUEUE_REMINDER_CLAIM_MIGRATION_NAME);
+  logger.info({ migration: REVIEW_QUEUE_REMINDER_CLAIM_MIGRATION_NAME }, "sqlite incremental migration applied");
+}
+
+const REVIEW_QUEUE_REMINDER_CLAIM_MIGRATION_NAME = "20261218170000_add_review_queue_reminder_claim";
+
 function applyFirstPrivateMessageSqliteMigration(
   db: Database,
   doneNames: Set<string>,
@@ -1462,6 +1528,7 @@ export function applySqliteBaseline(
     applyFirstPrivateMessageSqliteMigration(db, doneNames, applied, skipped, logger);
     applyLastPublishStartedAtSqliteMigration(db, doneNames, applied, skipped, logger);
     applyReviewQueueReminderAtAllSqliteMigration(db, doneNames, applied, skipped, logger);
+    applyReviewQueueReminderClaimSqliteMigration(db, doneNames, applied, skipped, logger);
     applyVotingCampaignsSqliteMigration(db, doneNames, applied, skipped, logger);
     applyCampaignAdminOnlySqliteMigration(db, doneNames, applied, skipped, logger);
     applyTenantFeedbackSqliteMigration(db, doneNames, applied, skipped, logger);

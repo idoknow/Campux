@@ -133,7 +133,7 @@ import {
   escapeCqCode,
 } from "../lib/bot-messages";
 import { buildFriendRequestAutoApprovePlan, buildSetFriendAddRequestParams, type OneBotRequestEvent } from "./onebot-friend-requests";
-import { collectOverdueReviewReminders, listPendingReviewQueue, reviewQueueReminderIntervalMs } from "./review-queue";
+import { collectOverdueReviewReminders, commitReviewQueueReminderSent, listPendingReviewQueue, releaseReviewQueueReminderClaim, reviewQueueReminderIntervalMs } from "./review-queue";
 import { PrivateRegistrationCoordinator } from "./private-registration";
 import {
   TenantInteractionGenerationFence,
@@ -1642,21 +1642,38 @@ export class OneBotRuntime {
       return;
     }
     this.reviewQueueReminderRunning = true;
-    const sentAt = new Date();
     try {
-      const reminders = await collectOverdueReviewReminders(prisma, sentAt);
+      // 收集阶段已完成原子认领；返回的每条 reminder 只含本扫描认领成功的稿件和唯一 claimToken。
+      const reminders = await collectOverdueReviewReminders(prisma, new Date());
       for (const reminder of reminders) {
         if (!reminder.bot.reviewGroupId) {
           continue;
         }
+        let delivered = false;
         try {
           for (const message of reminder.messageChunks) {
             await this.sendGroupMessage(reminder.bot.qqUin.toString(), reminder.bot.reviewGroupId, message);
           }
+          delivered = true;
         } catch (error) {
           this.logger.warn(
             { error, tenantId: reminder.bot.tenantId, botQqUin: reminder.bot.qqUin.toString(), groupId: reminder.bot.reviewGroupId },
             "failed to send review queue reminder",
+          );
+        }
+        // 逐条独立结算：某个租户的 commit/release 失败不影响其他条目的发送与释放。
+        try {
+          if (delivered) {
+            // 以实际发送成功的时刻作为下一轮计时起点，避免慢扫描把时间提前。
+            await commitReviewQueueReminderSent(prisma, reminder, new Date());
+          } else {
+            // 发送失败：只清自己 token 的认领，下一轮扫描会重试。
+            await releaseReviewQueueReminderClaim(prisma, reminder);
+          }
+        } catch (error) {
+          this.logger.warn(
+            { error, tenantId: reminder.bot.tenantId, botQqUin: reminder.bot.qqUin.toString(), groupId: reminder.bot.reviewGroupId },
+            delivered ? "failed to commit review queue reminder" : "failed to release review queue reminder claim",
           );
         }
       }

@@ -245,6 +245,8 @@ CREATE TABLE "Post" (
     "recallIgnored" BOOLEAN NOT NULL DEFAULT false,
     "recallIgnoredAt" DATETIME,
     "reviewQueueReminderSentAt" DATETIME,
+    "reviewQueueReminderClaimedAt" DATETIME,
+    "reviewQueueReminderClaimToken" TEXT,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" DATETIME NOT NULL,
     CONSTRAINT "Post_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,

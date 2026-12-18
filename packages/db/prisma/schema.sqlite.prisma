@@ -419,6 +419,9 @@ model Post {
   recallIgnored   Boolean          @default(false)
   recallIgnoredAt DateTime?
   reviewQueueReminderSentAt DateTime?
+  // 发送前原子认领的时间戳：与「成功发送时间」分开存，进程中断/发送失败时不会把未发出的提醒误当成已提醒。
+  reviewQueueReminderClaimedAt DateTime?
+  reviewQueueReminderClaimToken String?
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
   tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
