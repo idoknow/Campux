@@ -2889,7 +2889,7 @@ function AdminAiSettingsPanel({
               </label>
               <label className="grid gap-1 text-sm font-medium">
                 随机度
-                <Input type="number" step="0.1" min={0} max={1} value={form.temperature} disabled={busy || testing} onChange={(event) => onFormChange({ ...form, temperature: Number(event.target.value) })} />
+                <Input type="number" step="any" min={0} max={1} value={form.temperature} disabled={busy || testing} onChange={(event) => onFormChange({ ...form, temperature: Number(event.target.value) })} />
               </label>
               <label className="grid gap-1 text-sm font-medium">
                 超时秒数

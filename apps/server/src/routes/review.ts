@@ -237,13 +237,11 @@ export function registerReviewRoutes(app: FastifyInstance, queue: RuntimeQueue, 
 
   app.post("/api/review/ai-feedback/:analysisId", async (request, reply) => {
     const context = await requireTenantRole(request, reply, "reviewer");
-    const settings = await readTenantAiSettings(context.selectedTenant.id);
-    if (settings.rules.aiReviewFeedbackEnabled === false) {
-      return reply.code(409).send({ message: "人工审核 AI 反馈已关闭，不再记录用于训练 AI 的反馈" });
-    }
     const { analysisId } = z.object({ analysisId: z.string().uuid() }).parse(request.params);
     const body = z.object({ matched: z.boolean().optional(), humanAction: z.enum(["approve", "reject"]), analysisMode: z.enum(["assist", "auto", "shadow"]), humanComment: z.string().max(500).nullable().optional() }).parse(request.body);
     const saved = await runWithActiveTenantLease(prisma, context.selectedTenant.id, async (transaction) => {
+      const settings = await readTenantAiSettings(context.selectedTenant.id, transaction);
+      if (settings.rules.aiReviewFeedbackEnabled === false) return { kind: "feedback_disabled" as const };
       const expectedFinalStatus = body.humanAction === "approve" ? "approved" : "rejected";
       const analysis = await transaction.postAiAnalysis.findFirst({ where: { id: analysisId, tenantId: context.selectedTenant.id, mode: body.analysisMode }, select: { id: true, tenantId: true, postId: true, suggestedAction: true, categories: true, post: { select: { tenantId: true, status: true } } } });
       if (!analysis || analysis.post.tenantId !== context.selectedTenant.id) return null;
@@ -266,6 +264,7 @@ export function registerReviewRoutes(app: FastifyInstance, queue: RuntimeQueue, 
     });
     if (!saved.active) return reply.code(409).send({ message: "校园墙已暂停或归档" });
     if (!saved.value) return reply.code(404).send({ message: "AI 分析记录不存在" });
+    if (saved.value.kind === "feedback_disabled") return reply.code(409).send({ message: "人工审核 AI 反馈已关闭，不再记录用于训练 AI 的反馈" });
     if (saved.value.kind === "not_finalized") return reply.code(409).send({ message: "请先完成人工审核，再提交 AI 反馈" });
     if (saved.value.kind === "action_mismatch") return reply.code(409).send({ message: "反馈结论与稿件审核结果不一致；请按实际人工审核结论反馈" });
     if (saved.value.kind === "invalid_feedback") return reply.code(409).send({ message: "AI 反馈与分析结果不一致" });

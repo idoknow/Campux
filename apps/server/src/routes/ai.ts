@@ -141,6 +141,7 @@ export function registerAiRoutes(app: FastifyInstance) {
     const context = await requireTenantRole(request, reply, "admin");
     const body = normalizeRules(aiSettingsSchema.parse(request.body ?? {}));
     const settings = await updateTenantAiSettings(context.selectedTenant.id, body);
+    if (!settings) return reply.code(409).send({ message: "校园墙已暂停或归档" });
 
     await writeAuditLog({
       tenantId: context.selectedTenant.id,

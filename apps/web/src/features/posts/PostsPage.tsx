@@ -305,6 +305,13 @@ export function PostsPage({
   const [reviewPosts, setReviewPosts] = useState<ReviewPostItem[]>([]);
   const [reviewPagination, setReviewPagination] = useState<Pagination>(() => defaultPagination());
   const [aiFeedbackEnabled, setAiFeedbackEnabled] = useState(true);
+  const aiFeedbackEnabledRef = useRef(true);
+  const aiFeedbackAvailabilitySeqRef = useRef(0);
+  const applyAiFeedbackAvailability = (next: boolean, seq: number) => {
+    if (seq !== aiFeedbackAvailabilitySeqRef.current) return;
+    aiFeedbackEnabledRef.current = next;
+    setAiFeedbackEnabled(next);
+  };
   const [reviewLoading, setReviewLoading] = useState(false);
   const [pendingRecallLoading, setPendingRecallLoading] = useState(false);
   const [reviewStatus, setReviewStatus] = useState<ReviewStatusFilter>(() => readReviewListPreferences(tenantId).status);
@@ -1226,11 +1233,15 @@ export function PostsPage({
 
   useEffect(() => {
     if (!visible || activeTab !== "review" || !canReview) return;
+    const availabilitySeq = ++aiFeedbackAvailabilitySeqRef.current;
     let cancelled = false;
     void api<{ enabled: boolean }>("/api/review/ai-feedback/availability")
-      .then((data) => { if (!cancelled) setAiFeedbackEnabled(data.enabled !== false); })
+      .then((data) => { if (!cancelled) applyAiFeedbackAvailability(data.enabled !== false, availabilitySeq); })
       .catch(() => undefined);
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      aiFeedbackAvailabilitySeqRef.current += 1;
+    };
   }, [visible, activeTab, canReview, tenantId]);
 
   useEffect(() => {
@@ -1339,11 +1350,12 @@ export function PostsPage({
       page: "1",
       limit: "50",
     });
+    const availabilitySeq = ++aiFeedbackAvailabilitySeqRef.current;
     setPendingRecallLoading(true);
     try {
       const data = await api<{ posts: ReviewPostItem[]; pagination: Pagination; aiFeedbackEnabled?: boolean }>(`/api/review/posts?${params}`);
       setPendingRecallPosts(data.posts);
-      setAiFeedbackEnabled(data.aiFeedbackEnabled !== false);
+      applyAiFeedbackAvailability(data.aiFeedbackEnabled !== false, availabilitySeq);
     } finally {
       setPendingRecallLoading(false);
     }
@@ -1363,12 +1375,13 @@ export function PostsPage({
     if (keyword.length > 0) {
       params.set("q", keyword);
     }
+    const availabilitySeq = ++aiFeedbackAvailabilitySeqRef.current;
     setReviewLoading(true);
     try {
       const data = await api<{ posts: ReviewPostItem[]; pagination: Pagination; aiFeedbackEnabled?: boolean }>(`/api/review/posts?${params}`);
       setReviewPosts(data.posts);
       setReviewPagination(data.pagination);
-      setAiFeedbackEnabled(data.aiFeedbackEnabled !== false);
+      applyAiFeedbackAvailability(data.aiFeedbackEnabled !== false, availabilitySeq);
     } finally {
       setReviewLoading(false);
     }
@@ -1520,7 +1533,7 @@ export function PostsPage({
   }
 
   async function submitAiFeedback(post: ReviewPostItem, humanAction: "approve" | "reject", matched: boolean) {
-    if (!aiFeedbackEnabled) {
+    if (!aiFeedbackEnabledRef.current) {
       toast.error("人工审核反馈已关闭");
       return;
     }
@@ -1564,7 +1577,7 @@ export function PostsPage({
             : "已通过，正在生成发布任务。")
           : "已拒绝。",
       );
-      if (aiFeedbackEnabled && reviewed?.aiReview?.analysisId) {
+      if (aiFeedbackEnabledRef.current && reviewed?.aiReview?.analysisId) {
         const wantsFeedback = window.confirm("是否记录本次 AI 审核反馈？取消表示暂不反馈，不影响已完成的人工审核。");
         if (wantsFeedback) {
           const matched = window.confirm("人工结论与 AI 建议一致吗？确定为一致，取消为人工覆盖。");
