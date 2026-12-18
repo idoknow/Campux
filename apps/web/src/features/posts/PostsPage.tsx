@@ -261,6 +261,7 @@ export function PostsPage({
   posts,
   currentRole,
   activeTab,
+  visible = true,
   minePagination,
   mineLoading,
   autoFollowOwnPosts,
@@ -280,6 +281,7 @@ export function PostsPage({
   posts: PostItem[];
   currentRole: TenantRole;
   activeTab: PostsTab;
+  visible?: boolean;
   minePagination: Pagination;
   mineLoading: boolean;
   autoFollowOwnPosts: boolean;
@@ -1221,6 +1223,15 @@ export function PostsPage({
     setReviewPage(readQueryInt("review_page", 1, { min: 1 }));
     setDetailPostId(readQueryParam("post"));
   }, [activeTab, tenantId]);
+
+  useEffect(() => {
+    if (!visible || activeTab !== "review" || !canReview) return;
+    let cancelled = false;
+    void api<{ enabled: boolean }>("/api/review/ai-feedback/availability")
+      .then((data) => { if (!cancelled) setAiFeedbackEnabled(data.enabled !== false); })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [visible, activeTab, canReview, tenantId]);
 
   useEffect(() => {
     if (!canReview) {

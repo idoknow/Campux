@@ -229,6 +229,12 @@ export function registerReviewRoutes(app: FastifyInstance, queue: RuntimeQueue, 
     };
   });
 
+  app.get("/api/review/ai-feedback/availability", async (request, reply) => {
+    const context = await requireReadyTenant(request, reply, "reviewer");
+    const settings = await readTenantAiSettings(context.selectedTenant.id);
+    return { enabled: settings.rules.aiReviewFeedbackEnabled !== false };
+  });
+
   app.post("/api/review/ai-feedback/:analysisId", async (request, reply) => {
     const context = await requireTenantRole(request, reply, "reviewer");
     const settings = await readTenantAiSettings(context.selectedTenant.id);
