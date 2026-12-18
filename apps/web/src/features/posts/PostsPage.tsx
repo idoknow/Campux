@@ -302,6 +302,7 @@ export function PostsPage({
   const [pendingRecallPosts, setPendingRecallPosts] = useState<ReviewPostItem[]>([]);
   const [reviewPosts, setReviewPosts] = useState<ReviewPostItem[]>([]);
   const [reviewPagination, setReviewPagination] = useState<Pagination>(() => defaultPagination());
+  const [aiFeedbackEnabled, setAiFeedbackEnabled] = useState(true);
   const [reviewLoading, setReviewLoading] = useState(false);
   const [pendingRecallLoading, setPendingRecallLoading] = useState(false);
   const [reviewStatus, setReviewStatus] = useState<ReviewStatusFilter>(() => readReviewListPreferences(tenantId).status);
@@ -1329,8 +1330,9 @@ export function PostsPage({
     });
     setPendingRecallLoading(true);
     try {
-      const data = await api<{ posts: ReviewPostItem[]; pagination: Pagination }>(`/api/review/posts?${params}`);
+      const data = await api<{ posts: ReviewPostItem[]; pagination: Pagination; aiFeedbackEnabled?: boolean }>(`/api/review/posts?${params}`);
       setPendingRecallPosts(data.posts);
+      setAiFeedbackEnabled(data.aiFeedbackEnabled !== false);
     } finally {
       setPendingRecallLoading(false);
     }
@@ -1352,9 +1354,10 @@ export function PostsPage({
     }
     setReviewLoading(true);
     try {
-      const data = await api<{ posts: ReviewPostItem[]; pagination: Pagination }>(`/api/review/posts?${params}`);
+      const data = await api<{ posts: ReviewPostItem[]; pagination: Pagination; aiFeedbackEnabled?: boolean }>(`/api/review/posts?${params}`);
       setReviewPosts(data.posts);
       setReviewPagination(data.pagination);
+      setAiFeedbackEnabled(data.aiFeedbackEnabled !== false);
     } finally {
       setReviewLoading(false);
     }
@@ -1506,6 +1509,10 @@ export function PostsPage({
   }
 
   async function submitAiFeedback(post: ReviewPostItem, humanAction: "approve" | "reject", matched: boolean) {
+    if (!aiFeedbackEnabled) {
+      toast.error("人工审核反馈已关闭");
+      return;
+    }
     const analysisId = post.aiReview?.analysisId;
     if (post.status === "pending_approval") {
       toast.error("请先完成人工审核，再评价 AI 判断");
@@ -1546,7 +1553,7 @@ export function PostsPage({
             : "已通过，正在生成发布任务。")
           : "已拒绝。",
       );
-      if (reviewed?.aiReview?.analysisId) {
+      if (aiFeedbackEnabled && reviewed?.aiReview?.analysisId) {
         const wantsFeedback = window.confirm("是否记录本次 AI 审核反馈？取消表示暂不反馈，不影响已完成的人工审核。");
         if (wantsFeedback) {
           const matched = window.confirm("人工结论与 AI 建议一致吗？确定为一致，取消为人工覆盖。");
@@ -2620,6 +2627,7 @@ export function PostsPage({
         recallBusy={detailPost ? busyPostId === detailPost.id : false}
         {...(detailPost ? { onCancelAutoDecision: (post: ReviewPostItem) => cancelAutoDecision(post) } : {})}
         onAiFeedback={submitAiFeedback}
+        aiFeedbackEnabled={aiFeedbackEnabled}
         onTagsChanged={() => void onRefresh()}
         onRetryAiReview={retryAiReview}
         isAdmin={isAdmin}
@@ -3019,6 +3027,7 @@ function PostDetailDialog({
   onRecallDirectSilent,
   onCancelAutoDecision,
   onAiFeedback,
+  aiFeedbackEnabled = true,
   onTagsChanged,
   onRetryAiReview,
   isAdmin = false,
@@ -3028,6 +3037,7 @@ function PostDetailDialog({
   canDirectRecall?: boolean;
   recallBusy?: boolean;
   isAdmin?: boolean;
+  aiFeedbackEnabled?: boolean;
   onOpenChange: (open: boolean) => void;
   onPreview: (post: ReviewPostItem) => void;
   onImagePreview: (post: ReviewPostItem, images: PostImage[], index: number) => void;
@@ -3232,8 +3242,12 @@ function PostDetailDialog({
                   {post.aiReview.assessment.rewrittenText ? <div className="grid gap-2 rounded-md border border-violet-100 bg-white/60 p-2 text-xs dark:border-violet-800 dark:bg-slate-900/80"><p className="font-semibold text-violet-950 dark:text-violet-100">改写建议</p><p className="whitespace-pre-wrap break-words leading-5">{post.aiReview.assessment.rewrittenText}</p><Button size="sm" variant="outline" className="w-fit" onClick={() => { void navigator.clipboard.writeText(post.aiReview!.assessment!.rewrittenText!).then(() => toast.success("已复制改写建议")).catch(() => toast.error("复制失败")); }}>复制改写建议</Button></div> : null}
                   {post.aiReview.assessment.rejectionReason ? <div className="flex flex-wrap items-center gap-2"><p className="text-xs leading-5 text-violet-900 dark:text-violet-200">参考拒绝理由：{post.aiReview.assessment.rejectionReason}</p><Button size="sm" variant="outline" onClick={() => void navigator.clipboard.writeText(post.aiReview!.assessment!.rejectionReason!).then(() => toast.success("已复制拒绝理由")).catch(() => toast.error("复制失败"))}>复制理由</Button></div> : null}
 
-                  <div className="flex flex-wrap gap-2 border-t border-violet-200/70 pt-2"><Button size="sm" variant="outline" disabled={post.status === "pending_approval"} onClick={() => onAiFeedback(post, post.aiReview!.assessment!.suggestedAction === "reject" ? "reject" : "approve", true)}>AI 判断正确</Button><Button size="sm" variant="outline" disabled={post.status === "pending_approval"} onClick={() => onAiFeedback(post, post.aiReview!.assessment!.suggestedAction === "reject" ? "approve" : "reject", false)}>人工纠正 / AI 误判</Button></div>
-                  {post.status === "pending_approval" ? <p className="text-xs font-semibold text-amber-800 dark:text-amber-200">请先完成人工审核，再评价 AI 判断。</p> : null}
+                  {aiFeedbackEnabled ? (
+                    <div className="flex flex-wrap gap-2 border-t border-violet-200/70 pt-2"><Button size="sm" variant="outline" disabled={post.status === "pending_approval"} onClick={() => onAiFeedback(post, post.aiReview!.assessment!.suggestedAction === "reject" ? "reject" : "approve", true)}>AI 判断正确</Button><Button size="sm" variant="outline" disabled={post.status === "pending_approval"} onClick={() => onAiFeedback(post, post.aiReview!.assessment!.suggestedAction === "reject" ? "approve" : "reject", false)}>人工纠正 / AI 误判</Button></div>
+                  ) : (
+                    <p className="border-t border-violet-200/70 pt-2 text-xs leading-5 text-violet-700 dark:border-violet-800 dark:text-violet-300">人工审核反馈已关闭，不记录 AI 判断评价，也不用于训练 AI。</p>
+                  )}
+                  {aiFeedbackEnabled && post.status === "pending_approval" ? <p className="text-xs font-semibold text-amber-800 dark:text-amber-200">请先完成人工审核，再评价 AI 判断。</p> : null}
                   {isAdmin ? <AddAiEntityButton findings={post.aiReview.assessment.sensitiveFindings} analysisId={post.aiReview.analysisId ?? ""} /> : null}
                   <p className="border-t border-violet-200/70 pt-2 text-xs leading-5 text-violet-700 dark:border-violet-800 dark:text-violet-300">AI 不执行审核决定；请核对原文并由审核员作最终判断。</p>
                 </> : (

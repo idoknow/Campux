@@ -130,7 +130,7 @@ export function registerReviewRoutes(app: FastifyInstance, queue: RuntimeQueue, 
           }
         : {}),
     };
-    const [total, posts] = await Promise.all([
+    const [total, posts, aiSettings] = await Promise.all([
       prisma.post.count({ where }),
       prisma.post.findMany({
         where,
@@ -188,6 +188,7 @@ export function registerReviewRoutes(app: FastifyInstance, queue: RuntimeQueue, 
         skip: (query.page - 1) * query.limit,
         take: query.limit,
       }),
+      readTenantAiSettings(context.selectedTenant.id),
     ]);
     const assessmentRows = await Promise.all(posts.map((post) => prisma.postAiAnalysis.findFirst({
       where: { tenantId: context.selectedTenant.id, postId: post.id, mode: { in: ["assist", "auto", "shadow"] } },
@@ -224,11 +225,16 @@ export function registerReviewRoutes(app: FastifyInstance, queue: RuntimeQueue, 
         })(),
       })),
       pagination: toPagination(query.page, query.limit, total),
+      aiFeedbackEnabled: aiSettings.rules.aiReviewFeedbackEnabled !== false,
     };
   });
 
   app.post("/api/review/ai-feedback/:analysisId", async (request, reply) => {
     const context = await requireTenantRole(request, reply, "reviewer");
+    const settings = await readTenantAiSettings(context.selectedTenant.id);
+    if (settings.rules.aiReviewFeedbackEnabled === false) {
+      return reply.code(409).send({ message: "人工审核 AI 反馈已关闭，不再记录用于训练 AI 的反馈" });
+    }
     const { analysisId } = z.object({ analysisId: z.string().uuid() }).parse(request.params);
     const body = z.object({ matched: z.boolean().optional(), humanAction: z.enum(["approve", "reject"]), analysisMode: z.enum(["assist", "auto", "shadow"]), humanComment: z.string().max(500).nullable().optional() }).parse(request.body);
     const saved = await runWithActiveTenantLease(prisma, context.selectedTenant.id, async (transaction) => {

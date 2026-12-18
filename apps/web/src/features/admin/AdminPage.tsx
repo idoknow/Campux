@@ -196,8 +196,9 @@ type AiSettingsForm = {
   providers: AiProviderForm[];
   apiKeys: AiKeyForm[];
   privatePostAiEnabled: boolean;
-  aiReviewRules: { blockedPatterns: string[]; allowedCategories: string[]; tone: string; strictPrivacy: boolean };
+  aiReviewRules: { blockedPatterns: string[]; allowedCategories: string[]; tone: string; strictPrivacy: boolean; ruleBasedReview: boolean };
   aiReviewMode: "off" | "shadow" | "assist" | "auto";
+  aiReviewFeedbackEnabled: boolean;
   aiReviewConcurrency: number;
   autoModeration: { enabled: boolean; globalKillSwitch: boolean; autoApproveEnabled: boolean; autoRejectEnabled: boolean; minimumConfidence: number; autoApproveMinimumConfidence: number; autoRejectMinimumConfidence: number; delaySeconds: number };
   postTaggingEnabled: boolean;
@@ -870,6 +871,7 @@ export function AdminPage({
       privatePostAiEnabled: aiForm.privatePostAiEnabled,
       aiReviewRules: aiForm.aiReviewRules,
       aiReviewMode: aiForm.aiReviewMode,
+      aiReviewFeedbackEnabled: aiForm.aiReviewFeedbackEnabled,
       aiReviewConcurrency: aiForm.aiReviewConcurrency,
       autoModeration: aiForm.autoModeration,
       postTaggingEnabled: aiForm.postTaggingEnabled,
@@ -1554,106 +1556,32 @@ export function AdminPage({
                   onUploaded={onSaved}
                 />
                 <ExpandableSection
-                  title="AI 审核设置"
-                  description={`当前审核模式：${aiForm?.aiReviewMode === "auto" ? "自动决策" : aiForm?.aiReviewMode === "assist" ? "仅人工参考" : aiForm?.aiReviewMode === "shadow" ? "仅审计记录" : "关闭"}。自动决策按风险等级、AI 建议动作与置信度门槛处理；中高风险非拒绝建议转人工。运维可随时全局停止。`}
-                  badge="AI 辅助"
-                  tone="violet"
-                >
-                  <div className="grid gap-4">
-                    <section className="grid gap-3 rounded-md border border-slate-200 bg-slate-50 p-3">
-                    <p className="text-sm font-semibold text-slate-900">审核模式</p>
-                    <label className="grid max-w-sm gap-1 text-sm font-medium">
-                      审核模式
-                      <Select value={aiForm?.aiReviewMode ?? "off"} disabled={busy || aiTesting || !aiForm} onValueChange={(mode) => aiForm && setAiForm({ ...aiForm, aiReviewMode: mode as AiSettingsForm["aiReviewMode"] })}>
-                        <SelectTrigger><SelectValue /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="off">关闭</SelectItem>
-                          <SelectItem value="shadow">仅审计记录</SelectItem>
-                          <SelectItem value="assist">仅人工参考</SelectItem>
-                          <SelectItem value="auto">自动决策（有风险）</SelectItem>
-                        </SelectContent>
-                      </Select>
-                      <span className="text-xs font-normal text-slate-500">模型只生成建议，不是最终决定。服务端按自动审核开关、紧急暂停、风险等级、AI 建议动作与置信度门槛处理；不符合条件或无法判断时转人工。</span>
-                    </label>
-                    <label className="grid max-w-sm gap-1 text-sm font-medium">
-                      并发审核数（1-5）
-                      <Input
-                        type="number"
-                        min={1}
-                        max={5}
-                        step={1}
-                        value={aiForm?.aiReviewConcurrency ?? 2}
-                        disabled={busy || aiTesting || !aiForm}
-                        onChange={(event) => aiForm && setAiForm({ ...aiForm, aiReviewConcurrency: Math.min(5, Math.max(1, Math.trunc(Number(event.target.value) || 1))) })}
-                      />
-                      <span className="text-xs font-normal text-slate-500">同时进行的 AI 审核请求上限。短时间内超过该数量时会自动排队等待，不会跳过分析。</span>
-                    </label>
-                    <p className="text-xs leading-5 text-slate-600">建议与执行分开：AI 生成审核建议；是否自动执行由服务端安全门控决定。无法自动判断或未通过置信度门槛时，仍由审核员处理。</p>
-                    <div className="mt-3 grid gap-3 rounded-lg border p-3">
-                    <p className="text-sm font-semibold">自动决策参数 · {aiForm?.aiReviewMode === "auto" ? "当前模式生效" : "仅在自动决策模式生效"}</p>
-                    {aiForm?.aiReviewMode === "auto" ? <p className="text-xs text-amber-800">自动决策可能自动通过或拒绝投稿；保存前请确认下方策略、校准门槛和延迟设置。</p> : null}
-                    <label className="flex items-center justify-between text-sm">启用自动审核<Switch checked={aiForm?.autoModeration.enabled ?? false} disabled={busy || !aiForm || aiForm.aiReviewMode !== "auto"} onCheckedChange={(checked) => aiForm && setAiForm({ ...aiForm, autoModeration: { ...aiForm.autoModeration, enabled: checked } })} /></label>
-                    <label className="flex items-center justify-between text-sm">墙内紧急暂停<Switch checked={aiForm?.autoModeration.globalKillSwitch ?? false} disabled={busy || !aiForm || aiForm.aiReviewMode !== "auto"} onCheckedChange={(checked) => aiForm && setAiForm({ ...aiForm, autoModeration: { ...aiForm.autoModeration, globalKillSwitch: checked } })} /></label>
-                    <label className="flex items-center justify-between text-sm">启用低风险自动通过<Switch checked={aiForm?.autoModeration.autoApproveEnabled ?? false} disabled={busy || !aiForm || aiForm.aiReviewMode !== "auto"} onCheckedChange={(checked) => aiForm && setAiForm({ ...aiForm, autoModeration: { ...aiForm.autoModeration, autoApproveEnabled: checked } })} /></label>
-                    <label className="flex items-center justify-between text-sm">启用 AI 建议自动拒绝<Switch checked={aiForm?.autoModeration.autoRejectEnabled ?? false} disabled={busy || !aiForm || aiForm.aiReviewMode !== "auto"} onCheckedChange={(checked) => aiForm && setAiForm({ ...aiForm, autoModeration: { ...aiForm.autoModeration, autoRejectEnabled: checked } })} /></label>
-                    <div className="grid gap-2 md:grid-cols-2">
-                    <label className="grid gap-1 text-sm">自动通过最低置信度<Input type="number" min={0.9} max={1} step={0.01} value={aiForm?.autoModeration.autoApproveMinimumConfidence ?? 0.98} disabled={busy || !aiForm || aiForm.aiReviewMode !== "auto"} onChange={(event) => aiForm && setAiForm({ ...aiForm, autoModeration: { ...aiForm.autoModeration, autoApproveMinimumConfidence: Number(event.target.value) } })} /></label>
-                    <label className="grid gap-1 text-sm">自动拒绝最低置信度<Input type="number" min={0.9} max={1} step={0.01} value={aiForm?.autoModeration.autoRejectMinimumConfidence ?? 0.99} disabled={busy || !aiForm || aiForm.aiReviewMode !== "auto"} onChange={(event) => aiForm && setAiForm({ ...aiForm, autoModeration: { ...aiForm.autoModeration, autoRejectMinimumConfidence: Number(event.target.value) } })} /></label>
-                    <label className="grid gap-1 text-sm">延迟执行秒数<Input type="number" min={30} max={120} value={aiForm?.autoModeration.delaySeconds ?? 60} disabled={busy || !aiForm || aiForm.aiReviewMode !== "auto"} onChange={(event) => aiForm && setAiForm({ ...aiForm, autoModeration: { ...aiForm.autoModeration, delaySeconds: Number(event.target.value) } })} /></label>
-                    </div>
-                    </div>
-                    </section>
-                    <section className="grid gap-3 rounded-md border border-slate-200 bg-slate-50 p-3">
-                    <p className="text-sm font-semibold text-slate-900">审核规则</p>
-                    <label className="grid gap-1 text-sm font-medium">
-                      墙号风格/审核原则
-                      <Textarea value={aiForm?.aiReviewRules.tone ?? ""} maxLength={500} disabled={busy || aiTesting || !aiForm} onChange={(event) => aiForm && setAiForm({ ...aiForm, aiReviewRules: { ...aiForm.aiReviewRules, tone: event.target.value } })} placeholder="例如：保护未成年人隐私；表达轻松，不放大未经证实的校园纠纷。" />
-                    </label>
-                    <label className="mt-3 grid max-w-sm gap-1 text-sm font-medium">
-                      需重点检查的内容（每行一条）
-                      <Textarea value={aiForm?.aiReviewRules.blockedPatterns.join("\n") ?? ""} disabled={busy || aiTesting || !aiForm} onChange={(event) => aiForm && setAiForm({ ...aiForm, aiReviewRules: { ...aiForm.aiReviewRules, blockedPatterns: lines(event.target.value).slice(0, 100) } })} placeholder="泄露联系方式\n针对个人挂人" />
-                    </label>
-                    <label className="mt-3 grid max-w-sm gap-1 text-sm font-medium">
-                      允许的投稿类别（每行一条）
-                      <Textarea value={aiForm?.aiReviewRules.allowedCategories.join("\n") ?? ""} disabled={busy || aiTesting || !aiForm} onChange={(event) => aiForm && setAiForm({ ...aiForm, aiReviewRules: { ...aiForm.aiReviewRules, allowedCategories: lines(event.target.value).slice(0, 40) } })} placeholder="表白\n失物招领\n树洞" />
-                    </label>
-                    <label className="mt-3 flex items-center justify-between gap-3 text-sm font-medium">
-                      严格检查个人隐私
-                      <Switch checked={aiForm?.aiReviewRules.strictPrivacy ?? true} disabled={busy || aiTesting || !aiForm} onCheckedChange={(checked) => aiForm && setAiForm({ ...aiForm, aiReviewRules: { ...aiForm.aiReviewRules, strictPrivacy: checked } })} />
-                    </label>
-                    </section>
-                    <Button className="justify-self-start" disabled={busy || aiTesting || !aiForm} onClick={() => void saveAiSettings()}>
-                      <SaveIcon data-icon="inline-start" />
-                      保存审核设置
-                    </Button>
-                  </div>
-                </ExpandableSection>
-
-                <ExpandableSection
                   title="LLM 设置"
-                  description="配置发布短总结和私聊智能收稿使用的大模型、备用通道与密钥。"
+                  description="配置 LLM 能力、模型通道与密钥，并管理依赖 LLM 的 AI 功能（AI 审核、AI 标签、AI 语义收稿）。"
                   badge="AI 服务"
                   tone="amber"
                 >
-                  {aiSettings && aiForm ? (
-                    <AdminAiSettingsPanel
-                      settings={aiSettings}
-                      form={aiForm}
-                      busy={busy}
-                      testing={aiTesting}
-                      testResult={aiTestResult}
-                      modelOptions={aiModelOptions}
-                      fetchingModels={aiFetchingModels}
-                      onFormChange={setAiForm}
-                      onFetchModels={(index) => void fetchAiModels(index)}
-                      onPickModel={pickAiModel}
-                      onRemoveFallbackModel={removeAiFallbackModel}
-                      onSave={() => void saveAiSettings()}
-                      onTest={() => void testAiSettings()}
-                    />
-                  ) : (
-                    <LoadingBlock title="正在加载 LLM 设置" />
-                  )}
+                  <div className="grid gap-4">
+                    {aiSettings && aiForm ? (
+                      <AdminAiSettingsPanel
+                        settings={aiSettings}
+                        form={aiForm}
+                        busy={busy}
+                        testing={aiTesting}
+                        testResult={aiTestResult}
+                        modelOptions={aiModelOptions}
+                        fetchingModels={aiFetchingModels}
+                        onFormChange={setAiForm}
+                        onFetchModels={(index) => void fetchAiModels(index)}
+                        onPickModel={pickAiModel}
+                        onRemoveFallbackModel={removeAiFallbackModel}
+                        onSave={() => void saveAiSettings()}
+                        onTest={() => void testAiSettings()}
+                      />
+                    ) : (
+                      <LoadingBlock title="正在加载 LLM 设置" />
+                    )}
+                  </div>
                 </ExpandableSection>
 
                 <ExpandableSection
@@ -2749,13 +2677,12 @@ function MetadataPanel({
             </div>
           </SettingsSection>
         </div>
-        <div className="mt-5 flex flex-col gap-2 border-t border-slate-200 pt-4 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-xs leading-5 text-slate-500">保存后立即对前台生效；Logo 上传会单独保存。</p>
-          <Button className="px-5 font-medium" disabled={busy || logoUploading} onClick={onSave}>
+        <SettingsSaveFooter hint="保存后立即对前台生效；Logo 上传会单独保存。" className="mt-5">
+          <Button className="font-medium" disabled={busy || logoUploading} onClick={onSave}>
             <SaveIcon data-icon="inline-start" />
             保存墙面设置
           </Button>
-        </div>
+        </SettingsSaveFooter>
       </CardContent>
     </Card>
   );
@@ -2795,6 +2722,105 @@ function FallbackModelInput({
         添加
       </Button>
     </div>
+  );
+}
+
+function AiReviewFeatureSettings({
+  form,
+  busy,
+  testing,
+  onFormChange,
+}: {
+  form: AiSettingsForm;
+  busy: boolean;
+  testing: boolean;
+  onFormChange: (form: AiSettingsForm) => void;
+}) {
+  const disabled = busy || testing;
+  const mode = form.aiReviewMode;
+  return (
+    <section className="grid gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+      <div>
+        <p className="text-sm font-medium text-slate-900">AI 审核</p>
+        <p className="mt-1 text-xs leading-5 text-slate-500">依赖上方 LLM 能力。当前模式：{mode === "auto" ? "自动决策" : mode === "assist" ? "仅人工参考" : mode === "shadow" ? "仅审计记录" : "关闭"}。</p>
+      </div>
+      <label className="grid max-w-sm gap-1 text-sm font-medium">
+        审核模式
+        <Select value={mode} disabled={disabled} onValueChange={(value) => onFormChange({ ...form, aiReviewMode: value as AiSettingsForm["aiReviewMode"] })}>
+          <SelectTrigger><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="off">关闭</SelectItem>
+            <SelectItem value="shadow">仅审计记录</SelectItem>
+            <SelectItem value="assist">仅人工参考</SelectItem>
+            <SelectItem value="auto">自动决策（有风险）</SelectItem>
+          </SelectContent>
+        </Select>
+        <span className="text-xs font-normal text-slate-500">模型只生成建议，不是最终决定。服务端按自动审核开关、紧急暂停、风险等级、AI 建议动作与置信度门槛处理；不符合条件或无法判断时转人工。</span>
+      </label>
+      <label className="grid max-w-sm gap-1 text-sm font-medium">
+        并发审核数（1-5）
+        <Input
+          type="number"
+          min={1}
+          max={5}
+          step={1}
+          value={form.aiReviewConcurrency}
+          disabled={disabled}
+          onChange={(event) => onFormChange({ ...form, aiReviewConcurrency: Math.min(5, Math.max(1, Math.trunc(Number(event.target.value) || 1))) })}
+        />
+        <span className="text-xs font-normal text-slate-500">同时进行的 AI 审核请求上限。短时间内超过该数量时会自动排队等待，不会跳过分析。</span>
+      </label>
+      <p className="text-xs leading-5 text-slate-600">建议与执行分开：AI 生成审核建议；是否自动执行由服务端安全门控决定。无法自动判断或未通过置信度门槛时，仍由审核员处理。</p>
+      <div className="grid gap-3 rounded-md border border-slate-200 bg-white p-3">
+        <p className="text-sm font-medium text-slate-900">自动决策参数 · {mode === "auto" ? "当前模式生效" : "仅在自动决策模式生效"}</p>
+        {mode === "auto" ? <p className="text-xs text-amber-800">自动决策可能自动通过或拒绝投稿；保存前请确认下方策略、校准门槛和延迟设置。</p> : null}
+        <label className="flex items-center justify-between text-sm">启用自动审核<Switch checked={form.autoModeration.enabled} disabled={disabled || mode !== "auto"} onCheckedChange={(checked) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, enabled: checked } })} /></label>
+        <label className="flex items-center justify-between text-sm">墙内紧急暂停<Switch checked={form.autoModeration.globalKillSwitch} disabled={disabled || mode !== "auto"} onCheckedChange={(checked) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, globalKillSwitch: checked } })} /></label>
+        <label className="flex items-center justify-between text-sm">启用低风险自动通过<Switch checked={form.autoModeration.autoApproveEnabled} disabled={disabled || mode !== "auto"} onCheckedChange={(checked) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, autoApproveEnabled: checked } })} /></label>
+        <label className="flex items-center justify-between text-sm">启用 AI 建议自动拒绝<Switch checked={form.autoModeration.autoRejectEnabled} disabled={disabled || mode !== "auto"} onCheckedChange={(checked) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, autoRejectEnabled: checked } })} /></label>
+        <div className="grid gap-2 md:grid-cols-2">
+          <label className="grid gap-1 text-sm">自动通过最低置信度<Input type="number" min={0.9} max={1} step={0.01} value={form.autoModeration.autoApproveMinimumConfidence} disabled={disabled || mode !== "auto"} onChange={(event) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, autoApproveMinimumConfidence: Number(event.target.value) } })} /></label>
+          <label className="grid gap-1 text-sm">自动拒绝最低置信度<Input type="number" min={0.9} max={1} step={0.01} value={form.autoModeration.autoRejectMinimumConfidence} disabled={disabled || mode !== "auto"} onChange={(event) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, autoRejectMinimumConfidence: Number(event.target.value) } })} /></label>
+          <label className="grid gap-1 text-sm">延迟执行秒数<Input type="number" min={30} max={120} value={form.autoModeration.delaySeconds} disabled={disabled || mode !== "auto"} onChange={(event) => onFormChange({ ...form, autoModeration: { ...form.autoModeration, delaySeconds: Number(event.target.value) } })} /></label>
+        </div>
+      </div>
+      <div className="grid gap-2 border-t border-slate-200 pt-3">
+        <label className="flex items-center justify-between gap-3 text-sm font-medium">
+          人工审核反馈（用于训练 AI）
+          <Switch
+            checked={form.aiReviewFeedbackEnabled}
+            disabled={disabled}
+            onCheckedChange={(checked) => onFormChange({ ...form, aiReviewFeedbackEnabled: checked })}
+            aria-label="启用人工审核反馈用于训练 AI"
+          />
+        </label>
+        <p className="text-xs leading-5 text-slate-500">开启后，审核员完成人工审核时可记录「AI 判断正确 / 人工纠正」反馈，并用于自动审核校准和校园模型快照；关闭后审核页隐藏反馈入口，服务端不再收集，也不再使用历史反馈训练。</p>
+      </div>
+      <div className="grid gap-3 border-t border-slate-200 pt-3">
+        <p className="text-sm font-medium text-slate-900">审核规则</p>
+        <label className="flex items-center justify-between gap-3 text-sm font-medium">
+          根据规则审核
+          <Switch checked={form.aiReviewRules.ruleBasedReview} disabled={disabled} onCheckedChange={(checked) => onFormChange({ ...form, aiReviewRules: { ...form.aiReviewRules, ruleBasedReview: checked } })} />
+        </label>
+        {form.aiReviewRules.ruleBasedReview ? <p className="text-xs leading-5 text-slate-600">开启后 AI 审核会读取本墙「墙面设置 → 投稿规则」，逐条对照并在审核意见中写明违反的规则条目。</p> : null}
+        <label className="grid gap-1 text-sm font-medium">
+          墙号风格/审核原则
+          <Textarea value={form.aiReviewRules.tone} maxLength={500} disabled={disabled} onChange={(event) => onFormChange({ ...form, aiReviewRules: { ...form.aiReviewRules, tone: event.target.value } })} placeholder="例如：保护未成年人隐私；表达轻松，不放大未经证实的校园纠纷。" />
+        </label>
+        <label className="mt-3 grid max-w-sm gap-1 text-sm font-medium">
+          需重点检查的内容（每行一条）
+          <Textarea value={form.aiReviewRules.blockedPatterns.join("\n")} disabled={disabled} onChange={(event) => onFormChange({ ...form, aiReviewRules: { ...form.aiReviewRules, blockedPatterns: lines(event.target.value).slice(0, 100) } })} placeholder="泄露联系方式\n针对个人挂人" />
+        </label>
+        <label className="mt-3 grid max-w-sm gap-1 text-sm font-medium">
+          允许的投稿类别（每行一条）
+          <Textarea value={form.aiReviewRules.allowedCategories.join("\n")} disabled={disabled} onChange={(event) => onFormChange({ ...form, aiReviewRules: { ...form.aiReviewRules, allowedCategories: lines(event.target.value).slice(0, 40) } })} placeholder="表白\n失物招领\n树洞" />
+        </label>
+        <label className="mt-3 flex items-center justify-between gap-3 text-sm font-medium">
+          严格检查个人隐私
+          <Switch checked={form.aiReviewRules.strictPrivacy} disabled={disabled} onCheckedChange={(checked) => onFormChange({ ...form, aiReviewRules: { ...form.aiReviewRules, strictPrivacy: checked } })} />
+        </label>
+      </div>
+    </section>
   );
 }
 
@@ -3109,6 +3135,7 @@ function AdminAiSettingsPanel({
           </div>
 
           <div className="grid gap-3">
+            <AiReviewFeatureSettings form={form} busy={busy} testing={testing} onFormChange={onFormChange} />
             <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
               <div className="flex items-center justify-between gap-3">
                 <div>
@@ -3205,7 +3232,7 @@ function AdminAiSettingsPanel({
             </div>
           ) : null}
 
-          <div className="flex flex-wrap justify-end gap-2">
+          <SettingsSaveFooter hint="保存会同时应用 LLM 通道配置与下方启用的 AI 功能（含 AI 审核）。">
             {settings.apiKeyConfigured ? (
               <Button type="button" variant="outline" disabled={busy || testing} onClick={() => onFormChange({ ...form, apiKeys: [] })}>
                 <KeyRoundIcon data-icon="inline-start" />
@@ -3220,7 +3247,7 @@ function AdminAiSettingsPanel({
               <SaveIcon data-icon="inline-start" />
               保存 LLM 设置
             </Button>
-          </div>
+          </SettingsSaveFooter>
         </form>
       </CardContent>
     </Card>
@@ -3389,9 +3416,12 @@ function OAuthPanel({
               <p className="text-xs text-slate-500">用于可选地加密/解密 `state` 参数（Base64，32 字节）。</p>
             </label>
           </div>
-          <Button className="mt-4 px-5 font-medium" disabled={busy} onClick={() => void onSaveSettings(settingsForm)}>
-            保存 OAuth 设置
-          </Button>
+          <SettingsSaveFooter hint="保存后立即生效。" className="mt-4">
+            <Button className="font-medium" disabled={busy} onClick={() => void onSaveSettings(settingsForm)}>
+              <SaveIcon data-icon="inline-start" />
+              保存 OAuth 设置
+            </Button>
+          </SettingsSaveFooter>
         </div>
 
         <div className="mt-4 flex items-center justify-between gap-3">
@@ -4117,11 +4147,6 @@ function BotConfigEditor({
               </>
             ) : null}
           </div>
-          <div className="flex justify-end">
-            <Button variant="outline" size="sm" disabled={!canSave} onClick={saveConfig}>
-              保存基础设置
-            </Button>
-          </div>
         </div>
       </details>
 
@@ -4172,13 +4197,16 @@ function BotConfigEditor({
 
             />
             <p className="mt-1 text-xs font-semibold text-slate-400">秒内不重复回复；填 0 表示不限速。</p>
-            <Button className="mt-3 w-full" variant="outline" size="sm" disabled={!canSave} onClick={saveConfig}>
-              保存自动回复
-            </Button>
           </div>
         </div>
       </details>
       ) : null}
+      <SettingsSaveFooter hint="基础设置、审核通知与自动回复会一起保存。" className="mt-2">
+        <Button className="font-medium" disabled={!canSave} onClick={saveConfig}>
+          <SaveIcon data-icon="inline-start" />
+          保存机器人设置
+        </Button>
+      </SettingsSaveFooter>
     </div>
   );
 }
@@ -4869,6 +4897,23 @@ function ExpandableSection({
   );
 }
 
+function SettingsSaveFooter({
+  hint,
+  className = "",
+  children,
+}: {
+  hint?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={`flex flex-col gap-2 border-t border-slate-200 pt-3 sm:flex-row sm:items-center sm:justify-between ${className}`}>
+      {hint ? <p className="text-xs leading-5 text-slate-500">{hint}</p> : <span aria-hidden="true" />}
+      <div className="flex flex-wrap items-center gap-2 sm:justify-end">{children}</div>
+    </div>
+  );
+}
+
 /** 设置页的安静分组：标题 + 一句说明 + 字段，用细线分隔而不是嵌套卡片。 */
 function SettingsSection({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
   return (
@@ -5096,8 +5141,10 @@ function aiSettingsToForm(settings: TenantAiSettings): AiSettingsForm {
       allowedCategories: settings.rules.aiReviewRules?.allowedCategories ?? [],
       tone: settings.rules.aiReviewRules?.tone ?? "",
       strictPrivacy: settings.rules.aiReviewRules?.strictPrivacy ?? true,
+      ruleBasedReview: settings.rules.aiReviewRules?.ruleBasedReview ?? false,
     },
     aiReviewMode: settings.rules.aiReviewMode ?? "off",
+    aiReviewFeedbackEnabled: settings.rules.aiReviewFeedbackEnabled ?? true,
     aiReviewConcurrency: settings.rules.aiReviewConcurrency ?? 2,
     autoModeration: {
       enabled: settings.rules.autoModeration?.enabled ?? false,

@@ -48,14 +48,17 @@ export async function refreshTenantSchoolModel(tenantId: string): Promise<void> 
         if (!approved) await writeAuditLog({ tenantId, action: "tenant.ai_review.entity.promote", targetType: "school_entity", targetId: candidateKey.name, detail: { type, name, evidenceCount: combined.evidence.length } }, tx);
       }
     }
-    const [entities, feedback, settings] = await Promise.all([
+    const settings = await tx.tenantAiSettings.findUnique({ where: { tenantId }, select: { rules: true } });
+    const feedbackEnabled = (settings?.rules as Record<string, unknown> | null)?.aiReviewFeedbackEnabled !== false;
+    const [entities, feedback] = await Promise.all([
       tx.schoolEntity.findMany({ where: { tenantId }, orderBy: [{ sensitivity: "desc" }, { updatedAt: "desc" }], take: 500, select: { type: true, name: true, aliases: true, sensitivity: true, confidence: true, source: true, evidence: true } }),
-      tx.aiFeedback.findMany({ where: { tenantId }, orderBy: { createdAt: "desc" }, take: 500, select: { humanAction: true, matched: true, humanComment: true, aiAction: true } }),
-      tx.tenantAiSettings.findUnique({ where: { tenantId }, select: { rules: true } }),
+      feedbackEnabled
+        ? tx.aiFeedback.findMany({ where: { tenantId }, orderBy: { createdAt: "desc" }, take: 500, select: { humanAction: true, matched: true, humanComment: true, aiAction: true } })
+        : Promise.resolve([]),
     ]);
     const latest = await tx.schoolModelSnapshot.findFirst({ where: { tenantId }, orderBy: { version: "desc" }, select: { version: true } });
     await tx.schoolModelSnapshot.updateMany({ where: { tenantId, status: "active" }, data: { status: "superseded" } });
-    const snapshot = await tx.schoolModelSnapshot.create({ data: { tenantId, version: (latest?.version ?? 0) + 1, status: "active", summary: `校园审核上下文快照：收录 ${entities.length} 个实体和 ${feedback.length} 条人工反馈。`, entities: JSON.parse(JSON.stringify(entities)), riskMemory: JSON.parse(JSON.stringify(feedback)), rules: JSON.parse(JSON.stringify((settings?.rules as Record<string, unknown> | null)?.aiReviewRules ?? {})), metrics: { total: feedback.length, matched: feedback.filter((item) => item.matched).length, entityCount: entities.length, analysisCount: analyses.length } } });
+    const snapshot = await tx.schoolModelSnapshot.create({ data: { tenantId, version: (latest?.version ?? 0) + 1, status: "active", summary: feedbackEnabled ? `校园审核上下文快照：收录 ${entities.length} 个实体和 ${feedback.length} 条人工反馈。` : `校园审核上下文快照：收录 ${entities.length} 个实体（人工审核反馈训练已关闭）。`, entities: JSON.parse(JSON.stringify(entities)), riskMemory: JSON.parse(JSON.stringify(feedback)), rules: JSON.parse(JSON.stringify((settings?.rules as Record<string, unknown> | null)?.aiReviewRules ?? {})), metrics: { total: feedback.length, matched: feedback.filter((item) => item.matched).length, entityCount: entities.length, analysisCount: analyses.length } } });
     await writeAuditLog({ tenantId, action: "tenant.ai_review.snapshot.refresh", targetType: "school_model_snapshot", targetId: snapshot.id, detail: { version: snapshot.version, entityCount: entities.length, feedbackCount: feedback.length } }, tx);
   });
   if (!outcome.active) return;

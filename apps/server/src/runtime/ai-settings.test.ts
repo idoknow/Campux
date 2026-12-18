@@ -44,6 +44,17 @@ describe("AI settings normalization", () => {
     expect(aiSettingsSchema.safeParse({ rules: { autoModeration: { autoApproveMinimumConfidence: 0.96, autoRejectMinimumConfidence: 0.995 } } }).success).toBe(true);
   });
 
+  test("defaults manual review AI feedback to enabled and keeps opt-out", () => {
+    expect(normalizeAiRules(undefined).aiReviewFeedbackEnabled).toBe(true);
+    expect(normalizeAiRules({ aiReviewFeedbackEnabled: false }).aiReviewFeedbackEnabled).toBe(false);
+    expect(normalizeAiRules({ aiReviewFeedbackEnabled: "off" }).aiReviewFeedbackEnabled).toBe(true);
+
+    const saved = normalizeAiRules({ aiReviewMode: "assist", aiReviewFeedbackEnabled: false });
+    const merged = normalizeAiRules(mergeAiRules(saved, { aiReviewConcurrency: 3 }));
+    expect(merged.aiReviewFeedbackEnabled).toBe(false);
+    expect(aiSettingsSchema.safeParse({ rules: { aiReviewFeedbackEnabled: false } }).success).toBe(true);
+  });
+
   test("partial rule updates keep the saved rules and merge nested objects", () => {
     const saved = normalizeAiRules({ aiReviewMode: "auto", aiReviewConcurrency: 4, postTaggingEnabled: true, autoModeration: { enabled: true, delaySeconds: 60 } });
     const merged = normalizeAiRules(mergeAiRules(saved, { aiReviewConcurrency: 3 }));
