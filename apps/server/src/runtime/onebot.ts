@@ -127,7 +127,7 @@ import {
   escapeCqCode,
 } from "../lib/bot-messages";
 import { buildFriendRequestAutoApprovePlan, buildSetFriendAddRequestParams, type OneBotRequestEvent } from "./onebot-friend-requests";
-import { collectOverdueReviewReminders, listPendingReviewQueue, reviewQueueReminderIntervalMs } from "./review-queue";
+import { collectOverdueReviewReminders, listPendingReviewQueue, recordReviewQueueReminderSent, reviewQueueReminderIntervalMs } from "./review-queue";
 import { PrivateRegistrationCoordinator } from "./private-registration";
 import {
   TenantInteractionGenerationFence,
@@ -1537,6 +1537,7 @@ export class OneBotRuntime {
     const sentAt = new Date();
     try {
       const reminders = await collectOverdueReviewReminders(prisma, sentAt);
+      const sentReminders: typeof reminders = [];
       for (const reminder of reminders) {
         if (!reminder.bot.reviewGroupId) {
           continue;
@@ -1550,7 +1551,13 @@ export class OneBotRuntime {
             { error, tenantId: reminder.bot.tenantId, botQqUin: reminder.bot.qqUin.toString(), groupId: reminder.bot.reviewGroupId },
             "failed to send review queue reminder",
           );
+          continue;
         }
+        // 发送成功才落库：失败时保持原状态，下一轮扫描会重试，不会静默吞掉一次催审。
+        sentReminders.push(reminder);
+      }
+      if (sentReminders.length > 0) {
+        await recordReviewQueueReminderSent(prisma, sentReminders, sentAt);
       }
     } finally {
       this.reviewQueueReminderRunning = false;
