@@ -127,9 +127,13 @@ describe("applySqliteBaseline", () => {
     const oldBaseline = currentBaseline
       .replace(NEW_PRIVATE_REPLY, OLD_PRIVATE_REPLY)
       .replace('    "lastPublishStartedAt" DATETIME,\n', "")
+      .replace('    "reviewQueueReminderClaimedAt" DATETIME,\n', "")
+      .replace('    "reviewQueueReminderClaimToken" TEXT,\n', "")
       .replace('    "privateForwardGroupId" TEXT,\n', "");
     expect(oldBaseline).not.toBe(currentBaseline);
     expect(oldBaseline).not.toContain('"lastPublishStartedAt"');
+    expect(oldBaseline).not.toContain('"reviewQueueReminderClaimedAt"');
+    expect(oldBaseline).not.toContain('"reviewQueueReminderClaimToken"');
     expect(oldBaseline).not.toContain('"privateForwardGroupId"');
 
     try {
@@ -205,6 +209,15 @@ describe("applySqliteBaseline", () => {
         .query(`SELECT "migration_name" FROM "_prisma_migrations" WHERE "migration_name" = ?`)
         .get("20261029120000_add_private_forward_group");
       expect(forwardMigration).not.toBeNull();
+      const claimColumns = (after.query(`SELECT "name" FROM pragma_table_info('Post')`).all() as Array<{ name: string }>).map(
+        (row) => row.name,
+      );
+      expect(claimColumns).toContain("reviewQueueReminderClaimedAt");
+      expect(claimColumns).toContain("reviewQueueReminderClaimToken");
+      const claimMigration = after
+        .query(`SELECT "migration_name" FROM "_prisma_migrations" WHERE "migration_name" = ?`)
+        .get("20261218170000_add_review_queue_reminder_claim");
+      expect(claimMigration).not.toBeNull();
       expect(after.query("PRAGMA foreign_key_check").all()).toEqual([]);
       after.close();
 

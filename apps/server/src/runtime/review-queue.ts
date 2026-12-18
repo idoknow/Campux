@@ -269,7 +269,18 @@ export async function collectOverdueReviewReminders(
     }
 
     const items = orderedPosts.map(toReviewQueueItem);
-    const hiddenCount = Math.max(0, claimedIds.length - items.length);
+    // hiddenCount 统计本墙全部到期未审稿件中未在本次消息展示的部分：
+    // 候选查询按 limit 截断，只统计 claimedIds 会把超出 limit 的到期稿件漏掉。
+    const totalOverdue = await prisma.post.count({
+      where: {
+        ...overdueBase,
+        OR: [
+          { reviewQueueReminderSentAt: null, createdAt: { lte: overdueBefore } },
+          { reviewQueueReminderSentAt: { not: null, lte: overdueBefore } },
+        ],
+      },
+    });
+    const hiddenCount = Math.max(0, totalOverdue - items.length);
     reminders.push({
       bot: {
         id: bot.id,

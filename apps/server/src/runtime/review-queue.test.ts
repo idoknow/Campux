@@ -176,6 +176,20 @@ describe("collectOverdueReviewReminders", () => {
     expect(b).toHaveLength(0);
   });
 
+  test("counts overdue posts beyond the display limit in hiddenCount", async () => {
+    const posts = [
+      makePost({ id: "post-1", displayId: 1, createdAt: new Date(now.getTime() - 9 * HOUR) }),
+      makePost({ id: "post-2", displayId: 2, createdAt: new Date(now.getTime() - 8 * HOUR) }),
+      makePost({ id: "post-3", displayId: 3, createdAt: new Date(now.getTime() - 7 * HOUR) }),
+    ];
+    const prisma = createFakePrisma(posts);
+
+    const reminders = await collectOverdueReviewReminders(prisma, now, 1);
+    expect(reminders).toHaveLength(1);
+    expect(reminders[0]?.items).toHaveLength(1);
+    expect(reminders[0]?.hiddenCount).toBe(2);
+  });
+
   test("an interrupted claim can be recovered after the claim TTL expires", async () => {
     const posts = [makePost()];
     const prisma = createFakePrisma(posts);
