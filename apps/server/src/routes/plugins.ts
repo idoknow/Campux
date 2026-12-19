@@ -246,7 +246,8 @@ export function registerPluginRoutes(app: FastifyInstance, pluginRegistry: Plugi
     const context = await requireReadyTenant(request, reply, "admin");
     const parsed = tenantPluginConfigSchema.safeParse(request.body);
     if (!parsed.success) {
-      return reply.code(400).send({ message: "插件配置格式不正确" });
+      const firstIssue = parsed.error.issues[0]?.message;
+      return reply.code(400).send({ message: firstIssue ? `插件配置格式不正确：${firstIssue}` : "插件配置格式不正确" });
     }
     const before = await readTenantPluginConfig(prisma, context.selectedTenant.id);
     // 提交的 smtpPass 仍是掩码时，只允许在 SMTP 连接信息（host/port/user）不变的情况下

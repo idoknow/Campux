@@ -1,32 +1,10 @@
 import { URL } from "node:url";
-import { FONT_OPTIONS, isDefaultFont } from "@campux/domain";
+import { FONT_OPTIONS, isDefaultFont, isLegacyPostBgColor, isLegacyPostTextColor } from "@campux/domain";
 import { prisma } from "./prisma";
-
-// ── 允许的背景色名称 ──────────────────────────────────
-const ALLOWED_BG_COLORS = new Set([
-  "white",
-  "pink",
-  "blue",
-  "green",
-  "yellow",
-  "orange",
-  "purple",
-]);
 
 // ── 允许的字体名称 ────────────────────────────────────
 const ALLOWED_FONTS = new Set<string>([
   ...FONT_OPTIONS.filter((font) => !isDefaultFont(font.value)).map((font) => font.value),
-]);
-
-// ── 允许的文字颜色名称 ────────────────────────────────
-const ALLOWED_TEXT_COLORS = new Set([
-  "black",
-  "dark_red",
-  "dark_blue",
-  "dark_green",
-  "dark_pink",
-  "dark_purple",
-  "dark_orange",
 ]);
 
 // ── 注入检测正则 ──────────────────────────────────────
@@ -203,16 +181,22 @@ export function detectTextInjection(text: string): InjectionResult {
 }
 
 /**
- * 检测颜色值是否安全（只允许预定义的语义名称）。
+ * 检测颜色值是否安全：只允许旧版语义名称，或调用方传入的租户预设 value 列表。
  */
-export function validateBgColor(value: string | null | undefined): boolean {
+export function validateBgColor(
+  value: string | null | undefined,
+  allowedPresetValues: readonly string[] = [],
+): boolean {
   if (!value) return true;
-  return ALLOWED_BG_COLORS.has(value);
+  return isLegacyPostBgColor(value) || allowedPresetValues.includes(value);
 }
 
-export function validateTextColor(value: string | null | undefined): boolean {
+export function validateTextColor(
+  value: string | null | undefined,
+  allowedPresetValues: readonly string[] = [],
+): boolean {
   if (!value) return true;
-  return ALLOWED_TEXT_COLORS.has(value);
+  return isLegacyPostTextColor(value) || allowedPresetValues.includes(value);
 }
 
 export function validateFont(value: string | null | undefined): boolean {
@@ -284,47 +268,15 @@ export function validateRemoteGifUrls(urls: string[]): { valid: true } | { valid
 }
 
 /**
- * 检测投稿的所有字段是否存在注入风险。
- * 返回第一个检测到的注入结果。
+ * 检测投稿正文是否存在注入风险。
+ * 颜色/字体等样式字段由 validateBgColor / validateTextColor / validateFont 在投稿路由按
+ * 本墙预设白名单单独校验（非法返回 400），这里只检测正文，避免将来调用方再次把预设值当注入封号。
  */
 export function detectPostInjection(fields: {
   text: string;
-  bgColor?: string | null;
-  textColor?: string | null;
-  font?: string | null;
 }): InjectionResult {
   // 检查文本注入
-  const textResult = detectTextInjection(fields.text);
-  if (textResult.detected) return textResult;
-
-  // 检查背景色注入
-  if (fields.bgColor && !validateBgColor(fields.bgColor)) {
-    return {
-      detected: true,
-      type: "css_injection",
-      reason: `不允许的背景色：${fields.bgColor}`,
-    };
-  }
-
-  // 检查文字颜色注入
-  if (fields.textColor && !validateTextColor(fields.textColor)) {
-    return {
-      detected: true,
-      type: "css_injection",
-      reason: `不允许的文字颜色：${fields.textColor}`,
-    };
-  }
-
-  // 检查字体注入
-  if (fields.font && !validateFont(fields.font)) {
-    return {
-      detected: true,
-      type: "css_injection",
-      reason: `不允许的字体：${fields.font}`,
-    };
-  }
-
-  return { detected: false };
+  return detectTextInjection(fields.text);
 }
 
 /**

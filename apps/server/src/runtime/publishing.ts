@@ -32,6 +32,22 @@ import { buildPublicForumMediaUrl } from "../lib/public-forum-media";
 import type { RuntimeJob, RuntimeQueue } from "./queue";
 import { isTenantRuntimeActiveStatus, tenantRuntimeRelationFilter } from "../lib/tenant-runtime";
 import { runWithActiveTenantLease } from "../lib/tenant-runtime-lease";
+import { readTenantPluginConfig, type TenantPluginConfig } from "../lib/tenant-plugin-config";
+
+const emptyColorSelection: TenantPluginConfig["colorSelection"] = {
+  enabled: false,
+  backgroundColors: [],
+  textColors: [],
+};
+
+/** 发布渲染时解析多彩投稿的颜色预设；读不到配置时回落旧版颜色映射。 */
+async function readPublishColorSelection(tenantId: string): Promise<TenantPluginConfig["colorSelection"]> {
+  try {
+    return (await readTenantPluginConfig(prisma, tenantId)).colorSelection;
+  } catch {
+    return emptyColorSelection;
+  }
+}
 
 const maxPublishAttempts = 3;
 export const defaultPublishIntervalSeconds = 10;
@@ -2061,6 +2077,7 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
       await storage.ensureReady();
       // 配置了 LLM 且开启开关时，给每条稿件追加一句极短总结（≤16 字）。失败静默跳过，不阻塞发布。
       const summaryEnabled = await readTenantPublishLlmSummaryEnabled(prisma, attempt.tenantId);
+      const colorSelection = await readPublishColorSelection(attempt.tenantId);
       for (const target of postsToPublish) {
         const authorQq = target.author.qqUin.toString();
         forumTitles.push({ postId: target.displayId, anonymous: target.anonymous, authorQq });
@@ -2095,6 +2112,8 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
           anonymousAvatar: anonymousAvatar ?? undefined,
           bgColor: (target as { bgColor?: string | null }).bgColor ?? null,
           textColor: (target as { textColor?: string | null }).textColor ?? null,
+          bgColorPresets: colorSelection.backgroundColors,
+          textColorPresets: colorSelection.textColors,
           font: (target as { font?: string | null }).font ?? null,
           tags: serializeAssignedPostTags((target as { tagAssignments?: Parameters<typeof serializeAssignedPostTags>[0] }).tagAssignments).map((tag) => ({
             name: tag.name,
@@ -2249,6 +2268,7 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
     const isBatch = Boolean(attempt.batch);
     // 配置了 LLM 且开启开关时，给每条稿件文字追加一句极短总结（≤16 字）。失败静默跳过，不阻塞发布。
     const summaryEnabled = await readTenantPublishLlmSummaryEnabled(prisma, attempt.tenantId);
+    const colorSelection = await readPublishColorSelection(attempt.tenantId);
     for (const target of postsToPublish) {
       // 同一稿件发往多个墙时复用同一份提要：首个 attempt 生成并落库，其余墙直接读，
       // 避免 LLM temperature 造成各墙文字分叉，也省去重复调用。
@@ -2273,6 +2293,8 @@ async function handlePublishAttempt(queue: RuntimeQueue, logger: FastifyBaseLogg
         anonymousAvatar: anonymousAvatar ?? undefined,
         bgColor: (target as { bgColor?: string | null }).bgColor ?? null,
         textColor: (target as { textColor?: string | null }).textColor ?? null,
+        bgColorPresets: colorSelection.backgroundColors,
+        textColorPresets: colorSelection.textColors,
         font: (target as { font?: string | null }).font ?? null,
         tags: serializeAssignedPostTags((target as { tagAssignments?: Parameters<typeof serializeAssignedPostTags>[0] }).tagAssignments).map((tag) => ({
           name: tag.name,

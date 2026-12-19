@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { postCardBgStyle, postCardSurfaceStyle, postCardTextColor } from "./post-card-colors";
 import type { LucideIcon } from "lucide-react";
 import {
   AlertCircleIcon,
@@ -37,7 +38,7 @@ import { api } from "@/lib/api";
 import { renderMarkdown } from "@/lib/markdown";
 import { statusBadge } from "@/features/services/campaign-types";
 import type { Campaign } from "@/features/services/campaign-types";
-import type { AssignedPostTag, AutoModerationTrace, FeedbackItem, FeedbackMessageItem, Pagination, PendingPublishContext, PendingPublishItem, PostItem, PostTag, PostsTab, PostTimelineEntry, PublishedFeedItem, ReviewPostItem, TenantRole } from "@/types/app";
+import type { AssignedPostTag, AutoModerationTrace, FeedbackItem, FeedbackMessageItem, Pagination, PendingPublishContext, PendingPublishItem, PluginColorPreset, PostItem, PostTag, PostsTab, PostTimelineEntry, PublishedFeedItem, ReviewPostItem, TenantRole } from "@/types/app";
 import { canAccess, statusLabels } from "@/lib/app-model";
 import { readListPreferences, writeListPreferences } from "@/lib/list-preferences";
 import { hasAnyQueryParam, readQueryInt, readQueryParam, writeQueryParams } from "@/lib/url-query";
@@ -118,36 +119,31 @@ const postCardPalettes = [
 ];
 const defaultPostCardPalette = "border-slate-200 bg-white";
 
-// ── 颜色映射（与 packages/render 同步） ────────────────
-
-const BG_CARD_STYLE_MAP: Record<string, string> = {
-  pink:    "background: linear-gradient(135deg, #fef6f8 0%, #fdeef2 50%, #fce6ec 100%)",
-  blue:    "background: linear-gradient(135deg, #f6fafe 0%, #eef6fd 50%, #e6f2fc 100%)",
-  green:   "background: linear-gradient(135deg, #f6faf6 0%, #eef6ee 50%, #e6f2e6 100%)",
-  yellow:  "background: linear-gradient(135deg, #fefcf5 0%, #fdfaed 50%, #fcf8e5 100%)",
-  orange:  "background: linear-gradient(135deg, #fef9f5 0%, #fdf4ed 50%, #fcefe5 100%)",
-  purple:  "background: linear-gradient(135deg, #f9f6fe 0%, #f3eefd 50%, #ede6fc 100%)",
+// 多彩投稿预设由 AppShell 从 metadata 注入，卡片组件通过 context 取用。
+type PostColorPresets = {
+  bgColorPresets: readonly PluginColorPreset[];
+  textColorPresets: readonly PluginColorPreset[];
 };
 
-const TEXT_CARD_COLOR_MAP: Record<string, string> = {
-  black:       "#1a1a1a",
-  dark_red:    "#8B0000",
-  dark_blue:   "#00008B",
-  dark_green:  "#006400",
-  dark_pink:   "#C71585",
-  dark_purple: "#4B0082",
-  dark_orange: "#CC5500",
-};
+const PostColorPresetsContext = createContext<PostColorPresets>({
+  bgColorPresets: [],
+  textColorPresets: [],
+});
 
-function postCardBgStyle(bgColor: string | null): string | undefined {
-  if (!bgColor || bgColor === "white") return undefined;
-  return BG_CARD_STYLE_MAP[bgColor] ?? undefined;
+export function PostColorPresetsProvider({
+  bgColorPresets,
+  textColorPresets,
+  children,
+}: {
+  bgColorPresets: readonly PluginColorPreset[];
+  textColorPresets: readonly PluginColorPreset[];
+  children: ReactNode;
+}) {
+  const value = useMemo(() => ({ bgColorPresets, textColorPresets }), [bgColorPresets, textColorPresets]);
+  return <PostColorPresetsContext.Provider value={value}>{children}</PostColorPresetsContext.Provider>;
 }
 
-function postCardTextColor(textColor: string | null): string | undefined {
-  if (!textColor || textColor === "black") return undefined;
-  return TEXT_CARD_COLOR_MAP[textColor] ?? undefined;
-}
+// ── 颜色解析由 ./post-card-colors 提供（与 packages/render 共用 @campux/domain） ──
 
 const statusStyles: Record<string, string> = {
   pending_approval: "bg-amber-100 text-amber-900 ring-1 ring-amber-300",
@@ -3535,6 +3531,7 @@ function ReviewCard({
   onDetail: () => void;
   onCancelAutoDecision?: () => void;
 }) {
+  const { bgColorPresets, textColorPresets } = useContext(PostColorPresetsContext);
   const images = getPostImages(post.attachments);
   const authorName = post.author?.displayName ?? "未命名用户";
   const authorQq = post.author?.qqUin ?? "未知 QQ";
@@ -3542,11 +3539,11 @@ function ReviewCard({
   const canReviewPost = post.status === "pending_approval";
   const canApproveRecall = post.status === "pending_recall";
   const canDirectRecallPost = canDirectRecall && post.status === "published" && Boolean(onRecallDirect);
-  const cardBg = postCardBgStyle(post.bgColor);
-  const cardTextColor = postCardTextColor(post.textColor);
+  const cardBg = postCardBgStyle(post.bgColor, bgColorPresets);
+  const cardTextColor = postCardTextColor(post.textColor, textColorPresets, post.bgColor, bgColorPresets);
 
   return (
-    <Card className={`post-themed-surface overflow-hidden rounded-md border shadow-none ${palette}`} style={cardBg ? { background: cardBg.replace("background: ", "") } : undefined}>
+    <Card className={`post-themed-surface overflow-hidden rounded-md border shadow-none ${palette} ${cardBg ? "post-card-custom-surface" : ""}`} style={cardBg ? postCardSurfaceStyle(post.bgColor, bgColorPresets) : undefined}>
       <CardContent className="grid gap-2 p-2.5 md:gap-3 md:p-3">
         <PostMetaHeader
           displayId={`稿件 ${post.displayId}`}
@@ -3565,8 +3562,8 @@ function ReviewCard({
           }
         />
 
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs font-semibold text-slate-500">
-          <span className="min-w-0 truncate text-slate-800">{authorName}</span>
+        <div className="post-card-meta-muted flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs font-semibold text-slate-500">
+          <span className="post-card-meta-strong min-w-0 truncate text-slate-800">{authorName}</span>
           <span>QQ {authorQq}</span>
         </div>
 
@@ -3590,7 +3587,7 @@ function ReviewCard({
         ) : null}
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs font-semibold text-slate-500">
+          <div className="post-card-meta-muted flex min-w-0 flex-wrap items-center gap-2 text-xs font-semibold text-slate-500">
             <span>{formatPostDate(post.createdAt)}</span>
           </div>
           {canReviewPost ? (
@@ -3717,16 +3714,17 @@ function PostCard({
   onRecall: () => void;
   onToggleFollow: () => void;
 }) {
+  const { bgColorPresets, textColorPresets } = useContext(PostColorPresetsContext);
   const images = getPostImages(post.attachments);
   const statusClassName = statusStyles[post.status] ?? "bg-white text-slate-600";
   const canCancel = post.status === "pending_approval";
   const canRecall = post.status === "published";
   const canFollow = post.status === "published";
-  const cardBg = postCardBgStyle(post.bgColor);
-  const cardTextColor = postCardTextColor(post.textColor);
+  const cardBg = postCardBgStyle(post.bgColor, bgColorPresets);
+  const cardTextColor = postCardTextColor(post.textColor, textColorPresets, post.bgColor, bgColorPresets);
 
   return (
-    <Card className={`post-themed-surface overflow-hidden rounded-md border shadow-none ${palette}`} style={cardBg ? { background: cardBg.replace("background: ", "") } : undefined}>
+    <Card className={`post-themed-surface overflow-hidden rounded-md border shadow-none ${palette} ${cardBg ? "post-card-custom-surface" : ""}`} style={cardBg ? postCardSurfaceStyle(post.bgColor, bgColorPresets) : undefined}>
       <CardContent className="grid gap-2 p-2.5 md:gap-3 md:p-3">
         <PostMetaHeader
           displayId={post.displayId}
@@ -3777,12 +3775,12 @@ function PostCard({
           </a>
         ) : null}
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs font-bold text-slate-500">
+        <div className="post-card-meta-muted flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs font-bold text-slate-500">
           <span className="inline-flex items-center gap-1">
             <ClockIcon className="size-3.5" />
             {formatPostDate(post.createdAt)}
           </span>
-          <span className="inline-flex items-center gap-1 text-slate-500">
+          <span className="post-card-meta-muted inline-flex items-center gap-1 text-slate-500">
             <SparklesIcon className="size-3.5" />
             {post.status === "published" ? "已发布到墙上" : post.status === "publishing" && post.batch?.collecting ? waitingBatchLabel : statusLabels[post.status] ?? "处理中"}
           </span>
@@ -3845,7 +3843,7 @@ function PostMetaHeader({
           ) : null}
           <InfoPill icon={ImageIcon}>{imageCount} 个附件</InfoPill>
         </div>
-        {title ? <h3 className="mt-1.5 line-clamp-1 text-sm font-semibold leading-5 text-slate-950 md:mt-2 md:line-clamp-2 md:text-base md:leading-6">{title}</h3> : null}
+        {title ? <h3 className="post-card-meta-strong mt-1.5 line-clamp-1 text-sm font-semibold leading-5 text-slate-950 md:mt-2 md:line-clamp-2 md:text-base md:leading-6">{title}</h3> : null}
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 md:justify-end md:gap-2">
         {actions}
@@ -4018,11 +4016,11 @@ function PublishedFeedAuthorLine({ post, canViewIdentity }: { post: PublishedFee
   }
   // 实名稿件：所有成员可见昵称 + QQ。匿名稿件 + 审核员/管理员：显示真实身份并标注「匿名」。
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs font-semibold text-slate-500">
+    <div className="post-card-meta-muted flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs font-semibold text-slate-500">
       {post.anonymous && canViewIdentity ? (
         <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-amber-700">匿名（仅审核可见实名）</span>
       ) : null}
-      <span className="min-w-0 truncate text-slate-800">{post.author.displayName || "未命名用户"}</span>
+      <span className="post-card-meta-strong min-w-0 truncate text-slate-800">{post.author.displayName || "未命名用户"}</span>
       <span>QQ {post.author.qqUin}</span>
     </div>
   );
@@ -4037,11 +4035,12 @@ function PublishedFeedPostBlock({
   canViewIdentity: boolean;
   onImagePreview: (images: PostImage[], index: number, title: string) => void;
 }) {
+  const { bgColorPresets, textColorPresets } = useContext(PostColorPresetsContext);
   const images = getPostImages(post.attachments);
-  const cardBg = postCardBgStyle(post.bgColor);
-  const cardTextColor = postCardTextColor(post.textColor);
+  const cardBg = postCardBgStyle(post.bgColor, bgColorPresets);
+  const cardTextColor = postCardTextColor(post.textColor, textColorPresets, post.bgColor, bgColorPresets);
   return (
-    <div className="post-themed-surface grid gap-2" style={cardBg ? { background: cardBg.replace("background: ", "") } : undefined}>
+    <div className={`post-themed-surface grid gap-2 ${cardBg ? "post-card-custom-surface" : ""}`} style={cardBg ? postCardSurfaceStyle(post.bgColor, bgColorPresets) : undefined}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="inline-flex items-center rounded bg-sky-50 px-1.5 py-0.5 text-xs font-bold text-sky-700">稿件 {post.displayId}</span>
       </div>
@@ -4219,8 +4218,8 @@ function PostTextBlock({ text, createdAt, updatedAt, compact = false, textColor 
   if (compact) {
     if (enableMarkdown) {
       return (
-        <div className="post-themed-text rounded-md border border-slate-100 bg-slate-50/70 px-2.5 py-2" style={textColor ? { color: textColor } : undefined}>
-          <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] font-semibold text-slate-500">
+        <div className={`post-themed-text rounded-md border border-slate-100 px-2.5 py-2 ${textColor ? "post-text-panel-flush" : "bg-slate-50/70"}`} style={textColor ? { color: textColor } : undefined}>
+          <div className={`${textColor ? "post-card-meta-muted " : ""}mb-1 flex flex-wrap items-center gap-2 text-[11px] font-semibold text-slate-500`}>
             <span className="inline-flex items-center gap-1">
               <FileTextIcon className="size-3" />
               {text.length} 字
@@ -4236,8 +4235,8 @@ function PostTextBlock({ text, createdAt, updatedAt, compact = false, textColor 
       );
     }
     return (
-      <div className="post-themed-text rounded-md border border-slate-100 bg-slate-50/70 px-2.5 py-2" style={textColor ? { color: textColor } : undefined}>
-        <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] font-semibold text-slate-500">
+      <div className={`post-themed-text rounded-md border border-slate-100 px-2.5 py-2 ${textColor ? "post-text-panel-flush" : "bg-slate-50/70"}`} style={textColor ? { color: textColor } : undefined}>
+        <div className={`${textColor ? "post-card-meta-muted " : ""}mb-1 flex flex-wrap items-center gap-2 text-[11px] font-semibold text-slate-500`}>
           <span className="inline-flex items-center gap-1">
             <FileTextIcon className="size-3" />
             {text.length} 字
@@ -4255,8 +4254,8 @@ function PostTextBlock({ text, createdAt, updatedAt, compact = false, textColor 
 
   if (enableMarkdown) {
     return (
-      <div className="product-row-card p-3">
-        <div className="mb-2 flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-500">
+      <div className={`product-row-card p-3 ${textColor ? "post-text-panel-flush" : ""}`}>
+        <div className={`${textColor ? "post-card-meta-muted " : ""}mb-2 flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-500`}>
           <span className="inline-flex items-center gap-1">
             <FileTextIcon className="size-3.5" />
             {text.length} 字
@@ -4273,8 +4272,8 @@ function PostTextBlock({ text, createdAt, updatedAt, compact = false, textColor 
   }
 
   return (
-    <div className="product-row-card p-3">
-      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-500">
+    <div className={`product-row-card p-3 ${textColor ? "post-text-panel-flush" : ""}`}>
+      <div className={`${textColor ? "post-card-meta-muted " : ""}mb-2 flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-500`}>
         <span className="inline-flex items-center gap-1">
           <FileTextIcon className="size-3.5" />
           {text.length} 字

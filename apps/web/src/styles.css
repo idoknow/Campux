@@ -422,6 +422,26 @@
   color: var(--card-foreground) !important;
 }
 
+/* 自定义文字色时文字面板不再铺浅色底，让文字直接落在稿件卡片的背景色上 */
+.post-text-panel-flush {
+  background: transparent !important;
+}
+
+/* 自定义背景卡片上的标题/作者等元信息颜色由卡片上的 CSS 变量决定（按背景对比度选浅色或深色） */
+.post-card-custom-surface .post-card-meta-strong {
+  color: var(--post-meta-strong, #f8fafc) !important;
+}
+
+.post-card-custom-surface .post-card-meta-muted {
+  color: var(--post-meta-muted, #cbd5e1) !important;
+}
+
+/* 暗色模式下卡片背景会被主题色替换，元信息统一改用浅色 */
+.dark .post-card-custom-surface {
+  --post-meta-strong: #f8fafc !important;
+  --post-meta-muted: #cbd5e1 !important;
+}
+
 .dark .product-subsection {
   border-color: oklch(0.34 0.018 255);
   background: oklch(0.245 0.018 255);
