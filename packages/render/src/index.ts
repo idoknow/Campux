@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { FONT_FILE_MAP } from "@campux/domain";
+import { FONT_FILE_MAP, resolveReadablePostTextColor, resolvePostBgCss, type PostColorPreset } from "@campux/domain";
 import type { Browser } from "playwright-core";
 import { marked, Tokens } from "marked";
 
@@ -24,36 +24,20 @@ async function loadChromium() {
 }
 
 // ── 颜色映射 ──────────────────────────────────────────
-// CampuxNext 前端用语义名称传 bgColor/textColor，这里转成实际 CSS 值。
+// 旧版语义名称与租户预设的解析都放在 @campux/domain，未知值回落默认色，
+// 不把存储的原始字符串直接拼进样式。
 
-const BG_COLOR_MAP: Record<string, string> = {
-  white:  "#FFFFFF",
-  pink:   "linear-gradient(135deg, #fef6f8 0%, #fdeef2 50%, #fce6ec 100%)",
-  blue:   "linear-gradient(135deg, #f6fafe 0%, #eef6fd 50%, #e6f2fc 100%)",
-  green:  "linear-gradient(135deg, #f6faf6 0%, #eef6ee 50%, #e6f2e6 100%)",
-  yellow: "linear-gradient(135deg, #fefcf5 0%, #fdfaed 50%, #fcf8e5 100%)",
-  orange: "linear-gradient(135deg, #fef9f5 0%, #fdf4ed 50%, #fcefe5 100%)",
-  purple: "linear-gradient(135deg, #f9f6fe 0%, #f3eefd 50%, #ede6fc 100%)",
-};
-
-const TEXT_COLOR_MAP: Record<string, string> = {
-  black:       "#1a1a1a",
-  dark_red:    "#8B0000",
-  dark_blue:   "#00008B",
-  dark_green:  "#006400",
-  dark_pink:   "#C71585",
-  dark_purple: "#4B0082",
-  dark_orange: "#CC5500",
-};
-
-function resolveBgColor(raw: string | null | undefined): string {
-  if (!raw) return "#FFFFFF";
-  return BG_COLOR_MAP[raw] ?? raw;
+function resolveBgColor(raw: string | null | undefined, presets?: readonly PostColorPreset[]): string {
+  return resolvePostBgCss(raw, presets) ?? "#FFFFFF";
 }
 
-function resolveTextColor(raw: string | null | undefined): string {
-  if (!raw) return "#1a1a1a";
-  return TEXT_COLOR_MAP[raw] ?? raw;
+function resolveTextColor(
+  raw: string | null | undefined,
+  textPresets: readonly PostColorPreset[] | undefined,
+  bgRaw: string | null | undefined,
+  bgPresets: readonly PostColorPreset[] | undefined,
+): string {
+  return resolveReadablePostTextColor(raw, textPresets ?? [], bgRaw, bgPresets ?? []) ?? "#1a1a1a";
 }
 
 // 自定义 marked 扩展：++下划线++
@@ -144,6 +128,8 @@ export type RenderPostCardInput = {
   anonymousAvatar: string | null | undefined;
   bgColor?: string | null;
   textColor?: string | null;
+  bgColorPresets?: readonly PostColorPreset[];
+  textColorPresets?: readonly PostColorPreset[];
   font?: string | null;
   tags?: Array<{ name: string; color?: string | null }> | null;
 };
@@ -459,8 +445,8 @@ async function renderPostHtml(input: RenderPostCardInput) {
     : await qqAvatarDataUrl(input.authorQq);
   const corner = await qqAvatarDataUrl(input.cornerQq ?? process.env.CAMPUX_RENDER_CORNER_QQ);
   const banner = "";
-  const bgColor = resolveBgColor(input.bgColor);
-  const textColor = resolveTextColor(input.textColor);
+  const bgColor = resolveBgColor(input.bgColor, input.bgColorPresets);
+  const textColor = resolveTextColor(input.textColor, input.textColorPresets, input.bgColor, input.bgColorPresets);
   const font = input.font && input.font !== "default" ? input.font : null;
   const tagsHtml = renderTagsHtml(input.tags);
 

@@ -410,7 +410,12 @@ function ColorPresetEditor({ title, hint, values, max, disabled, onChange }: { t
           <p className="text-sm font-medium text-slate-900">{title}</p>
           <p className="text-xs text-slate-500">{hint}（最多 {max} 个预设）</p>
         </div>
-        <Button size="sm" variant="outline" disabled={disabled || values.length >= max} onClick={() => onChange([...values, { value: `color${values.length + 1}`, label: `预设${values.length + 1}`, hex: "#000000" }])}>
+        <Button size="sm" variant="outline" disabled={disabled || values.length >= max} onClick={() => {
+          const used = new Set(values.map((preset) => preset.value));
+          let index = 1;
+          while (used.has(`color${index}`)) index += 1;
+          onChange([...values, { value: `color${index}`, label: `预设${index}`, hex: "#000000" }]);
+        }}>
           + 新增预设
         </Button>
       </div>
@@ -1756,6 +1761,19 @@ export function PluginConfigPage({ tenantId, metadata, onSaved }: { tenantId: st
   }
 
   async function save() {
+    for (const [label, presets] of [
+      ["背景色预设", config.colorSelection.backgroundColors],
+      ["文字色预设", config.colorSelection.textColors],
+    ] as const) {
+      const seen = new Set<string>();
+      for (const preset of presets) {
+        if (seen.has(preset.value)) {
+          toast.error(`${label}的标识重复：${preset.value}`);
+          return;
+        }
+        seen.add(preset.value);
+      }
+    }
     setBusy(true);
     try {
       // botAlert 专有门禁：只要有未测试过的 botAlert 修改（无论当前在哪个面板，

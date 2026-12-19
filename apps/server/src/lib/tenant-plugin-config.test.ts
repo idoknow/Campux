@@ -1,0 +1,44 @@
+import { describe, expect, test } from "bun:test";
+import { parseTenantPluginConfig, tenantPluginConfigSchema } from "./tenant-plugin-config";
+
+const preset = (value: string, hex: string) => ({ value, label: value, hex });
+
+describe("tenantPluginConfigSchema color presets", () => {
+  test("rejects duplicate preset values", () => {
+    const result = tenantPluginConfigSchema.safeParse({
+      colorSelection: {
+        enabled: true,
+        backgroundColors: [preset("warm", "#F97316"), preset("warm", "#111111")],
+        textColors: [],
+      },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  test("accepts unique preset values", () => {
+    const result = tenantPluginConfigSchema.safeParse({
+      colorSelection: {
+        enabled: true,
+        backgroundColors: [preset("warm", "#F97316"), preset("rose", "#EC4899")],
+        textColors: [preset("white", "#FFFFFF"), preset("black", "#000000")],
+      },
+    });
+    expect(result.success).toBe(true);
+  });
+});
+
+describe("parseTenantPluginConfig legacy duplicates", () => {
+  test("dedupes duplicate preset values instead of discarding the whole config", () => {
+    const parsed = parseTenantPluginConfig({
+      markdownRender: { enabled: true },
+      colorSelection: {
+        enabled: true,
+        backgroundColors: [preset("warm", "#F97316"), preset("warm", "#111111")],
+        textColors: [preset("white", "#FFFFFF"), preset("white", "#EEEEEE")],
+      },
+    });
+    expect(parsed.markdownRender.enabled).toBe(true);
+    expect(parsed.colorSelection.backgroundColors).toEqual([preset("warm", "#F97316")]);
+    expect(parsed.colorSelection.textColors).toEqual([preset("white", "#FFFFFF")]);
+  });
+});

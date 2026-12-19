@@ -2,7 +2,7 @@ import type { AdminTab, AuthenticatedMe, MainTab, Pagination, PendingAttachment,
 import { canAccess, type NavItem } from "@/lib/app-model";
 import { AdminPage } from "@/features/admin/AdminPage";
 import { PostPage } from "@/features/posts/PostPage";
-import { PostsPage } from "@/features/posts/PostsPage";
+import { PostColorPresetsProvider, PostsPage } from "@/features/posts/PostsPage";
 import { StatsPage } from "@/features/stats/StatsPage";
 import { ServicesPage } from "@/features/services/ServicesPage";
 import { AiPage } from "@/features/ai/AiPage";
@@ -159,26 +159,31 @@ export function AppShell({
             </TabsContent>
 
             <TabsContent value="posts" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:slide-in-from-bottom-1 data-[state=inactive]:hidden duration-300">
-              <PostsPage
-                tenantId={me.currentTenant.id}
-                posts={posts}
-                currentRole={me.currentMembership.role}
-                activeTab={postsTab}
-                minePagination={postsPagination}
-                mineLoading={dataLoading}
-                autoFollowOwnPosts={me.user.autoFollowOwnPosts}
-                enableMarkdownRender={metadata.enableMarkdownRender}
-                enableFeedback={metadata.enableFeedback}
-                enableGraduation={metadata.enableGraduation}
-                enableCampaigns={metadata.enableCampaigns}
-                enableTodayInHistory={metadata.enableTodayInHistory}
-                enableCommentManagement={metadata.enableCommentManagement}
-                allowUserDeleteOwnPostComments={metadata.allowUserDeleteOwnPostComments}
-                onMinePageChange={onPostsPageChange}
-                onTabChange={onPostsTabChange}
-                onRefresh={onRefreshTenantData}
-                onRefreshMe={onRefreshMe}
-              />
+              <PostColorPresetsProvider
+                bgColorPresets={metadata.availableBgColors}
+                textColorPresets={metadata.availableTextColors}
+              >
+                <PostsPage
+                  tenantId={me.currentTenant.id}
+                  posts={posts}
+                  currentRole={me.currentMembership.role}
+                  activeTab={postsTab}
+                  minePagination={postsPagination}
+                  mineLoading={dataLoading}
+                  autoFollowOwnPosts={me.user.autoFollowOwnPosts}
+                  enableMarkdownRender={metadata.enableMarkdownRender}
+                  enableFeedback={metadata.enableFeedback}
+                  enableGraduation={metadata.enableGraduation}
+                  enableCampaigns={metadata.enableCampaigns}
+                  enableTodayInHistory={metadata.enableTodayInHistory}
+                  enableCommentManagement={metadata.enableCommentManagement}
+                  allowUserDeleteOwnPostComments={metadata.allowUserDeleteOwnPostComments}
+                  onMinePageChange={onPostsPageChange}
+                  onTabChange={onPostsTabChange}
+                  onRefresh={onRefreshTenantData}
+                  onRefreshMe={onRefreshMe}
+                />
+              </PostColorPresetsProvider>
             </TabsContent>
 
             <TabsContent value="services" forceMount className="m-0 flex h-full min-h-0 flex-col overflow-hidden data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:slide-in-from-bottom-1 data-[state=inactive]:hidden duration-300">

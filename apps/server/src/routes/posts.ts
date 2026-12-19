@@ -49,7 +49,7 @@ import {
   uploadAttachmentBytes,
   type PostAttachment,
 } from "../lib/attachments";
-import { detectPostInjection, validateRemoteGifUrls, createAutoBan } from "../lib/sanitize";
+import { detectPostInjection, validateRemoteGifUrls, createAutoBan, validateBgColor, validateTextColor, validateFont } from "../lib/sanitize";
 import { formatBanNotify } from "../lib/bot-messages";
 import { readSvgAvatarDataUrl } from "../lib/svg-avatars";
 import { readTenantPluginConfig } from "../lib/tenant-plugin-config";
@@ -454,14 +454,33 @@ function applyStoredImageHeaders(reply: FastifyReply, bytes: Uint8Array): boolea
 }
 
 /**
- * 读取投稿样式类插件的开关。读取失败按全部关闭处理：宁可少一个样式，
+ * 投稿样式类插件的开关与颜色预设。读取失败按全部关闭处理：宁可少一个样式，
  * 也不要出现"插件关了还生效"。
  */
-async function readPresentationPluginGates(tenantId: string): Promise<PresentationPluginGates> {
+type PresentationPluginState = {
+  gates: PresentationPluginGates;
+  colorSelection: TenantPluginConfig["colorSelection"];
+};
+
+const emptyColorSelection: TenantPluginConfig["colorSelection"] = {
+  enabled: false,
+  backgroundColors: [],
+  textColors: [],
+};
+
+/** 读取样式类插件开关与颜色预设；读不到配置时全部按关闭处理（fail-closed）。 */
+async function readPresentationPluginState(tenantId: string): Promise<PresentationPluginState> {
   try {
-    return presentationPluginGatesFrom(await readTenantPluginConfig(prisma, tenantId));
+    const config = await readTenantPluginConfig(prisma, tenantId);
+    return {
+      gates: presentationPluginGatesFrom(config),
+      colorSelection: config.colorSelection,
+    };
   } catch {
-    return disabledPresentationPluginGates;
+    return {
+      gates: disabledPresentationPluginGates,
+      colorSelection: emptyColorSelection,
+    };
   }
 }
 
@@ -901,8 +920,44 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
         };
       }
 
-      // 注入检测：XSS、CSS、代码、CQ 码
-      const injectionResult = detectPostInjection({ text, bgColor, textColor, font });
+      // 样式字段受预设插件控制：先按开关剥离（插件关闭时服务端一律丢弃，避免旧草稿、
+      // 缓存的前端包或构造的请求把已关闭的效果带进新稿件），再校验取值。
+      const presentationState = await readPresentationPluginState(context.selectedTenant.id);
+      ({ anonymousAvatar, bgColor, textColor, font, pendingTagNames } = stripDisabledPresentationFields(
+        { anonymousAvatar, bgColor, textColor, font, pendingTagNames },
+        presentationState.gates,
+      ));
+
+      // 颜色只接受旧版语义名称或本墙当前配置的预设值，字体只接受内置字体。
+      // 预设可能被管理员随时调整或删除，旧页面提交了失效选项按 400 提示刷新，
+      // 不走注入自动封禁（否则正常选色会直接封号 24 小时）。
+      if (bgColor && !validateBgColor(
+        bgColor,
+        presentationState.colorSelection.backgroundColors.map((preset) => preset.value),
+      )) {
+        throw {
+          status: 400,
+          message: "背景色选项已失效，请刷新页面后重试",
+        };
+      }
+      if (textColor && !validateTextColor(
+        textColor,
+        presentationState.colorSelection.textColors.map((preset) => preset.value),
+      )) {
+        throw {
+          status: 400,
+          message: "文字色选项已失效，请刷新页面后重试",
+        };
+      }
+      if (font && !validateFont(font)) {
+        throw {
+          status: 400,
+          message: "字体选项无效，请刷新页面后重试",
+        };
+      }
+
+      // 注入检测：XSS、CSS、代码、CQ 码（样式字段已在上方按白名单校验，这里只看正文）
+      const injectionResult = detectPostInjection({ text });
       if (injectionResult.detected) {
         // 自动封禁一天
         await createAutoBan({
@@ -928,13 +983,6 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
           message: `投稿包含不安全内容，账号已被封禁 24 小时：${injectionResult.reason}`,
         };
       }
-
-      // 样式字段受预设插件控制：注入检测之后再看插件开关，插件关闭时服务端一律丢弃，
-      // 避免旧草稿、缓存的前端包或构造的请求把已关闭的效果带进新稿件。
-      ({ anonymousAvatar, bgColor, textColor, font, pendingTagNames } = stripDisabledPresentationFields(
-        { anonymousAvatar, bgColor, textColor, font, pendingTagNames },
-        await readPresentationPluginGates(context.selectedTenant.id),
-      ));
 
       const remoteGifUrls = remoteGifClaims.map((claim) => claim.url);
       const remoteGifSigningSecret = remoteGifClaims.length > 0
@@ -1777,13 +1825,15 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
     });
 
     const customAvatarByShortId = new Map<string, string>();
+    let colorSelection: TenantPluginConfig["colorSelection"] = emptyColorSelection;
     try {
       const pluginConfig = await readTenantPluginConfig(prisma, post.tenantId);
+      colorSelection = pluginConfig.colorSelection;
       for (const item of pluginConfig.anonymousAvatar.items) {
         if (item.svg) customAvatarByShortId.set(item.id, item.svg);
       }
     } catch {
-      // 忽略：找不到插件配置时回退到内置头像
+      // 忽略：找不到插件配置时回退到内置头像与旧版颜色映射
     }
 
     const anonymousAvatar = post.anonymous && post.anonymousAvatar
@@ -1803,6 +1853,8 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
       anonymousAvatar: anonymousAvatar ?? undefined,
       bgColor: post.bgColor ?? null,
       textColor: post.textColor ?? null,
+      bgColorPresets: colorSelection.backgroundColors,
+      textColorPresets: colorSelection.textColors,
       font: post.font ?? null,
       tags: serializeAssignedPostTags(post.tagAssignments).map((tag) => ({ name: tag.name, color: tag.color })),
     });
@@ -1827,6 +1879,7 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
     const body = renderPreviewBodySchema.parse(request.body);
     // 预览也遵守插件开关：字体/配色插件关闭时按默认样式渲染，否则预览会给出
     // 一个投稿时并不会生效的效果。
+    const presentationState = await readPresentationPluginState(context.selectedTenant.id);
     const previewStyle = stripDisabledPresentationFields(
       {
         anonymousAvatar: null,
@@ -1835,7 +1888,7 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
         font: body.font ?? null,
         pendingTagNames: [],
       },
-      await readPresentationPluginGates(context.selectedTenant.id),
+      presentationState.gates,
     );
 
     const previewBot = await prisma.botAccount.findFirst({
@@ -1861,6 +1914,8 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
         anonymousAvatar: previewStyle.anonymousAvatar ?? undefined,
         bgColor: previewStyle.bgColor,
         textColor: previewStyle.textColor,
+        bgColorPresets: presentationState.colorSelection.backgroundColors,
+        textColorPresets: presentationState.colorSelection.textColors,
         font: previewStyle.font,
       });
 
