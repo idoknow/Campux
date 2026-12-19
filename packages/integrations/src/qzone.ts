@@ -1034,7 +1034,8 @@ function isCommentPublishSuccess(
       return { ok: true, commentId };
     }
     if (record.code === undefined && record.ret === undefined && record.subcode === undefined && message) {
-      if (/成功|succ|ok/i.test(message)) {
+      // 只接受完整的正向成功文案，避免「发布不成功」这类包含「成功」的失败提示被误判成功。
+      if (/^(?:成功|操作成功|发布成功|评论成功|回复成功|succ(?:ess)?|ok)[!！。.\s]*$/i.test(message.trim())) {
         return { ok: true, commentId: null };
       }
     }

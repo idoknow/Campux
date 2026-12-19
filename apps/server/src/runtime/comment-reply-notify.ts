@@ -22,15 +22,28 @@ const webNotifyRetryDelaysMs = [30_000, 120_000];
 const qzoneReplyMaxConsecutiveFailures = 20;
 const previewMaxLength = 30;
 
+export type CommentReplyDeliveryStatus = "delivered" | "unknown" | "failed";
+
 export type CommentReplyNotifierCaller = {
   sendPrivateMessageViaTenantBotAccount(
     tenantId: string,
     botAccountId: string,
     qqUin: string | bigint,
     message: string,
-  ): Promise<boolean>;
-  sendPrivateMessageViaTenantBots(tenantId: string, qqUin: string | bigint, message: string): Promise<boolean>;
+  ): Promise<boolean | CommentReplyDeliveryStatus>;
+  sendPrivateMessageViaTenantBots(
+    tenantId: string,
+    qqUin: string | bigint,
+    message: string,
+    excludeBotAccountId?: string,
+  ): Promise<boolean | CommentReplyDeliveryStatus>;
 };
+
+function normalizeDeliveryStatus(value: boolean | CommentReplyDeliveryStatus): CommentReplyDeliveryStatus {
+  if (value === true || value === "delivered") return "delivered";
+  if (value === "unknown") return "unknown";
+  return "failed";
+}
 
 function truncateReplyPreview(value: string, max: number) {
   const oneLine = value.replace(/\s+/g, " ").trim();
@@ -75,27 +88,32 @@ export function buildReplyNotificationMessage(input: {
   ].join("\n");
 }
 
-/** 优先用指定发布记录的墙号 bot 发送；无该 bot / 不在线 / 发送失败时回退租户任意在线 bot。不抛异常。 */
+/**
+ * 优先用指定发布记录的墙号 bot 发送；无该 bot / 不在线 / 明确被拒时回退租户其它在线 bot。
+ * 超时或连接断开属于「可能已送达」，保留 unknown 状态且不再换 bot 重发，避免收件人收到重复消息。
+ */
 export async function sendCommentReplyNotification(params: {
   tenantId: string;
   preferredBotAccountId?: string | null;
   qqUin: string | bigint;
   message: string;
   caller: CommentReplyNotifierCaller;
-}): Promise<boolean> {
+}): Promise<CommentReplyDeliveryStatus> {
   const { tenantId, preferredBotAccountId, qqUin, message, caller } = params;
   if (preferredBotAccountId) {
     try {
-      const sent = await caller.sendPrivateMessageViaTenantBotAccount(tenantId, preferredBotAccountId, qqUin, message);
-      if (sent) return true;
+      const sent = normalizeDeliveryStatus(await caller.sendPrivateMessageViaTenantBotAccount(tenantId, preferredBotAccountId, qqUin, message));
+      if (sent !== "failed") return sent;
     } catch {
-      // fall through to tenant bot fallback
+      // 发送方法抛错说明投递结果未知，不能换 bot 重发。
+      return "unknown";
     }
   }
   try {
-    return await caller.sendPrivateMessageViaTenantBots(tenantId, qqUin, message);
+    const fallback = await caller.sendPrivateMessageViaTenantBots(tenantId, qqUin, message, preferredBotAccountId ?? undefined);
+    return normalizeDeliveryStatus(fallback);
   } catch {
-    return false;
+    return "failed";
   }
 }
 
@@ -249,8 +267,8 @@ async function handleCommentReplyNotifyJob(
     message,
     caller,
   });
-  if (delivered) {
-    logger.debug({ commentId, parentCommentId: comment.replyToId }, "web comment reply notification delivered");
+  if (delivered !== "failed") {
+    logger.debug({ commentId, parentCommentId: comment.replyToId, delivery: delivered }, "web comment reply notification delivered");
     return;
   }
 
@@ -305,6 +323,7 @@ export function registerCommentReplyNotifyScheduler(deps: CommentReplyNotifySche
 
 export type ReplyNotifyRuntimeState = {
   botLastFetchAt: Map<string, number>;
+  attemptLastPolledAt: Map<string, number>;
   attemptFailures: Map<string, { count: number; skipUntil: number }>;
   commentFailures: Map<string, number>;
 };
@@ -312,6 +331,7 @@ export type ReplyNotifyRuntimeState = {
 export function createReplyNotifyRuntimeState(): ReplyNotifyRuntimeState {
   return {
     botLastFetchAt: new Map(),
+    attemptLastPolledAt: new Map(),
     attemptFailures: new Map(),
     commentFailures: new Map(),
   };
@@ -327,6 +347,10 @@ export async function runCommentQzoneReplyNotifyTick(
       status: "visible",
       qzoneSyncState: "synced",
       qzoneCommentId: { not: null },
+      // 只轮询网页端同步出去的顶层评论；楼中楼 tid 与顶层评论 id 分属不同命名空间，
+      // 且楼中楼回复通知受 msgdetail list_3 结构限制，待联调后再支持。
+      replyToId: null,
+      replyToQzoneCommentId: null,
       post: {
         status: { in: ["published", "pending_recall"] },
         tenant: tenantRuntimeRelationFilter,
@@ -383,20 +407,55 @@ export async function runCommentQzoneReplyNotifyTick(
   });
   const attemptById = new Map(attempts.map((attempt) => [attempt.id, attempt]));
 
-  // 每个 attempt 的墙号同步评论 qzoneCommentId 集合：用于过滤掉墙号替网页用户发出的楼中楼。
+  // 每个 attempt 下按「QZone 顶层根评论」分组记录墙号替网页用户发出的楼中楼 tid：
+  // 回复 tid 只在所属根下唯一，不能跨根或与顶层评论 id 混用同一集合。
   const syncedRows = await prisma.postComment.findMany({
     where: {
       attemptId: { in: attemptIds },
-      qzoneCommentId: { not: null },
     },
-    select: { attemptId: true, qzoneCommentId: true },
+    select: {
+      id: true,
+      attemptId: true,
+      qzoneCommentId: true,
+      replyToId: true,
+      replyToQzoneCommentId: true,
+    },
   });
-  const syncedIdsByAttempt = new Map<string, Set<string>>();
+  const rowsByAttempt = new Map<string, typeof syncedRows>();
   for (const row of syncedRows) {
-    if (!row.attemptId || !row.qzoneCommentId) continue;
-    const set = syncedIdsByAttempt.get(row.attemptId) ?? new Set<string>();
-    set.add(row.qzoneCommentId);
-    syncedIdsByAttempt.set(row.attemptId, set);
+    if (!row.attemptId) continue;
+    const rows = rowsByAttempt.get(row.attemptId) ?? [];
+    rows.push(row);
+    rowsByAttempt.set(row.attemptId, rows);
+  }
+  const resolveRootQzoneId = (
+    row: { id: string; qzoneCommentId: string | null; replyToId: string | null; replyToQzoneCommentId: string | null },
+    byId: Map<string, typeof syncedRows[number]>,
+  ): string | null => {
+    let current: typeof row | undefined = row;
+    const seen = new Set<string>();
+    while (current) {
+      if (current.replyToQzoneCommentId) return current.replyToQzoneCommentId;
+      if (!current.replyToId) return current.qzoneCommentId;
+      if (seen.has(current.id)) return null;
+      seen.add(current.id);
+      current = byId.get(current.replyToId);
+    }
+    return null;
+  };
+  const syncedReplyIdsByAttempt = new Map<string, Map<string, Set<string>>>();
+  for (const [attemptId, rows] of rowsByAttempt) {
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    const byRoot = new Map<string, Set<string>>();
+    for (const row of rows) {
+      if (!row.qzoneCommentId || (!row.replyToId && !row.replyToQzoneCommentId)) continue;
+      const rootId = resolveRootQzoneId(row, byId);
+      if (!rootId) continue;
+      const set = byRoot.get(rootId) ?? new Set<string>();
+      set.add(row.qzoneCommentId);
+      byRoot.set(rootId, set);
+    }
+    syncedReplyIdsByAttempt.set(attemptId, byRoot);
   }
 
   const groups = new Map<string, typeof syncCandidates>();
@@ -409,6 +468,7 @@ export async function runCommentQzoneReplyNotifyTick(
 
   const fetchComments = deps.fetchComments ?? getQZoneEmotionComments;
   const botLastFetchAt = runtimeState.botLastFetchAt;
+  const attemptLastPolledAt = runtimeState.attemptLastPolledAt;
   const attemptFailures = runtimeState.attemptFailures;
   const commentFailures = runtimeState.commentFailures;
   const notifiedCommentIds: string[] = [];
@@ -416,7 +476,11 @@ export async function runCommentQzoneReplyNotifyTick(
   let sentMessages = 0;
 
   const nowMs = now.getTime();
-  for (const [attemptId, group] of groups) {
+  // 同一 bot 服务多条稿件时按最近轮询时间升序轮转，避免第一条稿件永久占住 45s 间隔。
+  const orderedGroups = Array.from(groups.entries()).sort((left, right) => (
+    (attemptLastPolledAt.get(left[0]) ?? 0) - (attemptLastPolledAt.get(right[0]) ?? 0)
+  ));
+  for (const [attemptId, group] of orderedGroups) {
     const attempt = attemptById.get(attemptId);
     if (!attempt || !attempt.qzoneTid) {
       continue;
@@ -450,6 +514,7 @@ export async function runCommentQzoneReplyNotifyTick(
     let snapshot: QZoneComment[] = [];
     try {
       botLastFetchAt.set(botAccountId, nowMs);
+      attemptLastPolledAt.set(attemptId, nowMs);
       fetchedAttempts += 1;
       const result = await fetchComments({
         uin: botQqUin,
@@ -477,9 +542,11 @@ export async function runCommentQzoneReplyNotifyTick(
       continue;
     }
 
-    const syncedQzoneIds = syncedIdsByAttempt.get(attemptId) ?? new Set<string>();
     for (const candidate of group) {
-      const newReplies = collectNewReplies(candidate, snapshot, syncedQzoneIds);
+      const syncedReplyIds = candidate.qzoneCommentId
+        ? syncedReplyIdsByAttempt.get(attemptId)?.get(candidate.qzoneCommentId) ?? new Set<string>()
+        : new Set<string>();
+      const newReplies = collectNewReplies(candidate, snapshot, syncedReplyIds);
       if (newReplies.length === 0) {
         continue;
       }
@@ -513,7 +580,7 @@ export async function runCommentQzoneReplyNotifyTick(
         caller: deps.caller,
       });
 
-      if (!delivered) {
+      if (delivered === "failed") {
         const nextFailures = consecutiveFailures + 1;
         commentFailures.set(candidate.id, nextFailures);
         if (nextFailures === qzoneReplyMaxConsecutiveFailures) {
@@ -538,6 +605,9 @@ export async function runCommentQzoneReplyNotifyTick(
       }
 
       sentMessages += 1;
+      if (delivered === "unknown") {
+        deps.logger.warn({ commentId: candidate.id, attemptId }, "comment qzone reply notification delivery uncertain; baseline advanced to avoid duplicate");
+      }
       commentFailures.delete(candidate.id);
       notifiedCommentIds.push(candidate.id);
 

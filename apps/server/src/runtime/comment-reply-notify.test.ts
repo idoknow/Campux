@@ -241,7 +241,7 @@ describe("sendCommentReplyNotification", () => {
       qqUin: "123",
       message: "hello",
       caller: failed.caller,
-    })).resolves.toBe(true);
+    })).resolves.toBe("delivered");
     expect(failed.preferredCalls).toHaveLength(1);
     expect(failed.fallbackCalls).toHaveLength(1);
 
@@ -252,9 +252,31 @@ describe("sendCommentReplyNotification", () => {
       qqUin: "123",
       message: "hello",
       caller: noPreferred.caller,
-    })).resolves.toBe(true);
+    })).resolves.toBe("delivered");
     expect(noPreferred.preferredCalls).toHaveLength(0);
     expect(noPreferred.fallbackCalls).toHaveLength(1);
+  });
+
+  test("does not fall back on unknown delivery", async () => {
+    const calls = { preferred: 0, fallback: 0 };
+    const caller = {
+      sendPrivateMessageViaTenantBotAccount: async () => {
+        calls.preferred += 1;
+        return "unknown" as const;
+      },
+      sendPrivateMessageViaTenantBots: async () => {
+        calls.fallback += 1;
+        return "delivered" as const;
+      },
+    };
+    await expect(sendCommentReplyNotification({
+      tenantId: "tenant-1",
+      preferredBotAccountId: "bot-1",
+      qqUin: "123",
+      message: "hello",
+      caller,
+    })).resolves.toBe("unknown");
+    expect(calls).toEqual({ preferred: 1, fallback: 0 });
   });
 });
 
@@ -424,7 +446,13 @@ describe("runCommentQzoneReplyNotifyTick", () => {
       }),
     ];
     state.attempts = [attemptRecord()];
-    state.syncedRows = [{ attemptId: "attempt-1", qzoneCommentId: "r-synced" }];
+    state.syncedRows = [{
+      id: "row-r-synced",
+      attemptId: "attempt-1",
+      qzoneCommentId: "r-synced",
+      replyToId: null,
+      replyToQzoneCommentId: "q1",
+    }];
     const fetchCalls: any[] = [];
     const c = callerStub({ preferred: true });
     const result = await runCommentQzoneReplyNotifyTick({

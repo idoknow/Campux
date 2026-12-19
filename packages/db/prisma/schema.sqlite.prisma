@@ -9,6 +9,7 @@ datasource db {
 }
 
 
+
 enum TenantStatus {
   active
   paused
@@ -466,6 +467,14 @@ model PostComment {
   /// none | pending | synced | failed | unsupported | delete_pending | delete_failed | deleted
   qzoneSyncState        String    @default("none")
   qzoneSyncError        String?
+  /// 发布对账阶段：reconciling 表示已成功 POST 到 QZone，重试只解析/确认评论 id，不得再次 POST
+  qzoneSyncPhase        String?
+  /// 已成功提交给 QZone 的实际评论文案（对账阶段用于快照匹配）
+  qzoneSyncSubmittedContent String?
+  /// 发布前快照中已存在的同文案评论 id 列表（JSON 字符串数组），避免把旧评论误认成新评论
+  qzoneSyncExcludedIds  Json?
+  /// 对账阶段已从快照确认的 QZone 评论 id，重试时直接完成收尾
+  qzoneSyncResolvedId   String?
   /// QZone 侧评论/楼中楼 tid（必须与 msgdetail 快照同一 id 空间）
   qzoneCommentId        String?
   /// 本次同步真实 @ 是否生效（false = 回退为 {作者}({QQ号}) 署名）

@@ -20,8 +20,8 @@ type ForeignKeyRow = { id: number; seq: number; table: string; from: string; to:
 function expectReservationSchema(db: Database): void {
   const table = db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(tableName) as { sql: string } | null;
   expect(table).not.toBeNull();
-  expect(table!.sql).toContain('FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id")');
-  expect(table!.sql).toContain('FOREIGN KEY ("tenantId", "postId") REFERENCES "Post" ("tenantId", "id")');
+  expect(table!.sql).toMatch(/FOREIGN KEY \("tenantId"\)\s+REFERENCES "Tenant"\s*\("id"\)/);
+  expect(table!.sql).toMatch(/FOREIGN KEY \("tenantId", "postId"\)\s+REFERENCES "Post"\s*\("tenantId", "id"\)/);
   expect(table!.sql).toMatch(/CHECK\s*\(\s*"periodType"\s+IN\s*\('hourly',\s*'daily'\)\s*\)/);
   expect(table!.sql).toMatch(/CHECK\s*\(\s*"status"\s+IN\s*\('reserved',\s*'consumed',\s*'released'\)\s*\)/);
 
@@ -67,8 +67,8 @@ describe("durable publish quota reservation schema", () => {
       expect(sql).toContain('FOREIGN KEY ("tenantId", "postId") REFERENCES "Post"("tenantId", "id")');
       expect(sql).toMatch(/CHECK\s*\(\s*"periodType"\s+IN\s*\('hourly',\s*'daily'\)\s*\)/);
       expect(sql).toMatch(/CHECK\s*\(\s*"status"\s+IN\s*\('reserved',\s*'consumed',\s*'released'\)\s*\)/);
-      expect(sql).toContain(`UNIQUE INDEX "${uniqueIndex}"`);
-      expect(sql).toContain(`INDEX "${statusIndex}"`);
+      expect(sql).toMatch(new RegExp(`UNIQUE INDEX(?: IF NOT EXISTS)? "${uniqueIndex}"`));
+      expect(sql).toMatch(new RegExp(`INDEX(?: IF NOT EXISTS)? "${statusIndex}"`));
     }
   });
 });

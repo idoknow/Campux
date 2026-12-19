@@ -227,7 +227,13 @@ export function registerCommentRoutes(app: FastifyInstance, queue: RuntimeQueue)
         return reply.code(404).send({ message: "回复的空间评论不存在或不可见" });
       }
       const syncedNative = await prisma.postComment.findMany({
-        where: { tenantId, attemptId: thread.attemptId, qzoneCommentId: { not: null } },
+        where: {
+          tenantId,
+          attemptId: thread.attemptId,
+          qzoneCommentId: { not: null },
+          replyToId: null,
+          replyToQzoneCommentId: null,
+        },
         select: { qzoneCommentId: true },
       });
       const syncedQzoneIds = new Set(syncedNative.map((item) => item.qzoneCommentId).filter(Boolean));
@@ -243,6 +249,10 @@ export function registerCommentRoutes(app: FastifyInstance, queue: RuntimeQueue)
       if (body.replyToId) {
         if (parentComment && parentComment.qzoneSyncState === "synced" && parentComment.qzoneCommentId) {
           qzoneSyncState = "pending";
+        } else if (parentComment && parentComment.qzoneSyncState === "pending") {
+          // 父评论仍在排队同步：子回复保持 pending，等父评论拿到空间 id 后再调度，
+          // 不能立刻判为 unsupported（否则父评论稍后同步成功也不会补发这条回复）。
+          qzoneSyncState = "pending";
         } else {
           qzoneSyncState = "unsupported";
           qzoneSyncError = "父评论尚未同步到空间";
@@ -252,31 +262,33 @@ export function registerCommentRoutes(app: FastifyInstance, queue: RuntimeQueue)
       }
     }
 
-    const created = await prisma.postComment.create({
-      data: {
+    const created = await prisma.$transaction(async (transaction) => {
+      const comment = await transaction.postComment.create({
+        data: {
+          tenantId,
+          postId: thread.anchorPostId,
+          attemptId: thread.attemptId,
+          authorUserId: context.user.id,
+          content: body.content,
+          replyToId: body.replyToId ?? null,
+          replyToQzoneCommentId: body.replyToQzoneCommentId ?? null,
+          status: "visible",
+          qzoneSyncState,
+          qzoneSyncError,
+        },
+        include: {
+          author: { select: { id: true, displayName: true, qqUin: true } },
+        },
+      });
+      await writeAuditLog({
         tenantId,
-        postId: thread.anchorPostId,
-        attemptId: thread.attemptId,
-        authorUserId: context.user.id,
-        content: body.content,
-        replyToId: body.replyToId ?? null,
-        replyToQzoneCommentId: body.replyToQzoneCommentId ?? null,
-        status: "visible",
-        qzoneSyncState,
-        qzoneSyncError,
-      },
-      include: {
-        author: { select: { id: true, displayName: true, qqUin: true } },
-      },
-    });
-
-    await writeAuditLog({
-      tenantId,
-      actorId: context.user.id,
-      action: "comment.create",
-      targetType: "post",
-      targetId: threadPost.id,
-      detail: { commentId: created.id, attemptId: thread.attemptId },
+        actorId: context.user.id,
+        action: "comment.create",
+        targetType: "post",
+        targetId: threadPost.id,
+        detail: { commentId: comment.id, attemptId: thread.attemptId },
+      }, transaction);
+      return comment;
     });
 
     if (qzoneSyncState === "pending") {

@@ -127,6 +127,9 @@ export async function resolveCommentThreadForRequest(params: {
   if (!post) {
     return { ok: false, status: 404, message: "稿件不存在" };
   }
+  if (post.status !== "published" && post.status !== "pending_recall") {
+    return { ok: false, status: 404, message: "稿件尚未发布，无法评论" };
+  }
 
   const batchId = post.batchItem?.batchId ?? null;
   const authorIds = new Set(post.batchItem?.batch.items.map((item) => item.post.authorId) ?? []);
@@ -230,6 +233,7 @@ export type CommentNode = {
   source: "campux" | "qzone";
   authorName: string;
   content: string;
+  images?: string[];
   createdAt: string | null;
   mine: boolean;
   canDelete: boolean;
@@ -287,7 +291,7 @@ export function createNativeCommentNode(
 }
 
 function createQZoneReplyNode(
-  reply: { id: string; uin: string; name: string; content: string; createdAt: string | null },
+  reply: { id: string; uin: string; name: string; content: string; images?: string[]; createdAt: string | null },
   fallbackId: string,
 ): CommentNode {
   return {
@@ -295,6 +299,7 @@ function createQZoneReplyNode(
     source: "qzone",
     authorName: reply.name || reply.uin || "匿名",
     content: reply.content,
+    ...(reply.images && reply.images.length > 0 ? { images: reply.images } : {}),
     createdAt: reply.createdAt,
     mine: false,
     canDelete: false,
@@ -389,6 +394,7 @@ export function mergeCommentTimeline(input: MergeCommentTimelineInput): {
       source: "qzone",
       authorName: comment.name || comment.uin || "匿名",
       content: comment.content,
+      ...(comment.images && comment.images.length > 0 ? { images: comment.images } : {}),
       createdAt: comment.createdAt,
       mine: false,
       canDelete: !isDeleted && qzoneCanDelete,

@@ -233,7 +233,20 @@ async function handleQZonePostMetricRefresh(
       forceRefresh ? forceRefreshLockMs : refreshFreshnessMs,
     ),
   );
-  if (!claim.active || !claim.value) {
+  if (!claim.active) {
+    logger.info({ attemptId, botAccountId, forceRefresh }, "qzone post metric refresh skipped for inactive tenant");
+    return;
+  }
+  if (!claim.value) {
+    if (forceRefresh) {
+      const existingCheckedAt = attempt.qzonePostMetrics[0]?.checkedAt ?? null;
+      const nextAttemptAt = existingCheckedAt
+        ? Math.max(now + 1000, existingCheckedAt.getTime() + forceRefreshLockMs + 1000)
+        : now + 5_000;
+      queue.rescheduleCurrent(job, new Date(nextAttemptAt));
+      logger.info({ attemptId, botAccountId, forceRefresh, nextAttemptAt: new Date(nextAttemptAt) }, "qzone post metric force refresh deferred after refresh claim lost");
+      return;
+    }
     logger.info({ attemptId, botAccountId, forceRefresh }, "qzone post metric refresh skipped after refresh claim lost");
     return;
   }

@@ -1552,12 +1552,17 @@ export class OneBotRuntime {
   }
 
   /**
-   * Sends a private message to a user via the first online, enabled bot of the
-   * tenant that succeeds. Returns true if delivered. Used by the followed-post
-   * comment digest scheduler so a user with multiple walls/bots only gets one
-   * copy of each digest instead of one per bot.
+   * Sends a private message via the first online, enabled bot of the tenant
+   * (excluding an already-tried bot when requested). Returns delivery status:
+   * `unknown` means the request may have reached the recipient (timeout/disconnect
+   * after send) and callers must not retry through another bot.
    */
-  async sendPrivateMessageViaTenantBots(tenantId: string, userQqUin: string | bigint, message: string): Promise<boolean> {
+  async sendPrivateMessageViaTenantBots(
+    tenantId: string,
+    userQqUin: string | bigint,
+    message: string,
+    excludeBotAccountId?: string,
+  ): Promise<"delivered" | "unknown" | "failed"> {
     const bots = await prisma.botAccount.findMany({
       where: {
         tenantId,
@@ -1568,31 +1573,37 @@ export class OneBotRuntime {
       },
     });
     for (const bot of bots) {
+      if (excludeBotAccountId && bot.id === excludeBotAccountId) {
+        continue;
+      }
       const status = this.getBotConnectionStatus(bot.qqUin.toString());
       if (!status.online) {
         continue;
       }
       try {
         await this.sendPrivateMessage(bot.qqUin.toString(), userQqUin, message);
-        return true;
+        return "delivered";
       } catch (error) {
         this.logger.warn({ error, botQqUin: bot.qqUin.toString(), tenantId }, "failed to send private message via tenant bot");
+        if (error instanceof OneBotActionTimeoutError || error instanceof OneBotConnectionUnavailableError) {
+          return "unknown";
+        }
       }
     }
-    return false;
+    return "failed";
   }
 
   /**
-   * Sends a private message via a specific tenant bot account when it is online,
-   * otherwise falls back to any online bot of the same tenant. Used by comment
-   * reply notifications so the wall bot that owns the post thread is preferred.
+   * Sends a private message via a specific tenant bot account when it is online.
+   * Does not scan other bots itself; callers own fallback so the already-tried
+   * bot is not attempted twice.
    */
   async sendPrivateMessageViaTenantBotAccount(
     tenantId: string,
     botAccountId: string,
     userQqUin: string | bigint,
     message: string,
-  ): Promise<boolean> {
+  ): Promise<"delivered" | "unknown" | "failed"> {
     const bot = await prisma.botAccount.findFirst({
       where: {
         id: botAccountId,
@@ -1600,19 +1611,24 @@ export class OneBotRuntime {
         enabled: true,
       },
     });
-    if (bot) {
-      const botQqUin = bot.qqUin.toString();
-      const status = this.getBotConnectionStatus(botQqUin);
-      if (status.online) {
-        try {
-          await this.sendPrivateMessage(botQqUin, userQqUin, message);
-          return true;
-        } catch (error) {
-          this.logger.warn({ error, botQqUin, tenantId }, "failed to send private message via preferred tenant bot");
-        }
-      }
+    if (!bot) {
+      return "failed";
     }
-    return this.sendPrivateMessageViaTenantBots(tenantId, userQqUin, message);
+    const botQqUin = bot.qqUin.toString();
+    const status = this.getBotConnectionStatus(botQqUin);
+    if (!status.online) {
+      return "failed";
+    }
+    try {
+      await this.sendPrivateMessage(botQqUin, userQqUin, message);
+      return "delivered";
+    } catch (error) {
+      this.logger.warn({ error, botQqUin, tenantId }, "failed to send private message via preferred tenant bot");
+      if (error instanceof OneBotActionTimeoutError || error instanceof OneBotConnectionUnavailableError) {
+        return "unknown";
+      }
+      return "failed";
+    }
   }
 
   async sendGroupMessage(botQqUin: string, groupId: string | bigint, message: unknown) {

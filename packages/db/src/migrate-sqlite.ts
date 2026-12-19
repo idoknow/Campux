@@ -163,6 +163,23 @@ function applyReviewQueueReminderClaimSqliteMigration(
 
 const REVIEW_QUEUE_REMINDER_CLAIM_MIGRATION_NAME = "20261218170000_add_review_queue_reminder_claim";
 
+function ensurePostCommentReconcileColumns(db: Database): void {
+  const columns = new Set(
+    (db.query(`PRAGMA table_info("PostComment")`).all() as Array<{ name: string }>).map((column) => column.name),
+  );
+  const additions: Array<[string, string]> = [
+    ["qzoneSyncPhase", "TEXT"],
+    ["qzoneSyncSubmittedContent", "TEXT"],
+    ["qzoneSyncExcludedIds", "JSONB"],
+    ["qzoneSyncResolvedId", "TEXT"],
+  ];
+  for (const [name, type] of additions) {
+    if (!columns.has(name)) {
+      db.exec(`ALTER TABLE "PostComment" ADD COLUMN "${name}" ${type}`);
+    }
+  }
+}
+
 function applyPostCommentSqliteMigration(
   db: Database,
   doneNames: Set<string>,
@@ -178,14 +195,16 @@ function applyPostCommentSqliteMigration(
     .get() as { present: number } | null;
   if (!tenantTable || !postTable) return;
 
+  const existingTable = db
+    .query(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'PostComment'`)
+    .get() as { present: number } | null;
+  if (existingTable) {
+    ensurePostCommentReconcileColumns(db);
+  }
   if (doneNames.has(POST_COMMENT_MIGRATION_NAME)) {
     skipped.push(POST_COMMENT_MIGRATION_NAME);
     return;
   }
-
-  const existingTable = db
-    .query(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'PostComment'`)
-    .get() as { present: number } | null;
   if (existingTable) {
     db.run(
       `INSERT INTO "_prisma_migrations"
@@ -215,6 +234,10 @@ function applyPostCommentSqliteMigration(
       "deletedById" TEXT,
       "qzoneSyncState" TEXT NOT NULL DEFAULT 'none',
       "qzoneSyncError" TEXT,
+      "qzoneSyncPhase" TEXT,
+      "qzoneSyncSubmittedContent" TEXT,
+      "qzoneSyncExcludedIds" JSONB,
+      "qzoneSyncResolvedId" TEXT,
       "qzoneCommentId" TEXT,
       "syncedViaAt" BOOLEAN,
       "syncAttempts" INTEGER NOT NULL DEFAULT 0,

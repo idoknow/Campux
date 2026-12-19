@@ -35,6 +35,7 @@ import { GraduationCapIcon } from "lucide-react";
 import { GraduationPendingReview, GraduationRejectDialog, useGraduationReviewQueue } from "@/features/graduation/GraduationReview";
 import { TodayInHistoryPanel } from "./TodayInHistoryPanel";
 import { CommentsPanel } from "./CommentsPanel";
+import { ImageLightboxContext, QZoneCommentImages, type PostImage } from "./qzone-comment-images";
 import { api } from "@/lib/api";
 import { renderMarkdown } from "@/lib/markdown";
 import { statusBadge } from "@/features/services/campaign-types";
@@ -53,14 +54,6 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-
-type PostImage = {
-  kind?: "image";
-  key?: string;
-  url?: string;
-  fileName?: string;
-  contentType?: string;
-};
 
 type RenderPreviewState = {
   open: boolean;
@@ -102,15 +95,7 @@ type ImagePreviewState = {
 };
 
 // 让深层嵌套的评论配图也能复用顶层看图浮窗，避免逐层透传回调
-type ImageLightbox = (images: PostImage[], index: number, title: string) => void;
-const ImageLightboxContext = createContext<ImageLightbox | null>(null);
-
 const MarkdownContext = createContext(false);
-
-function useImageLightbox(): ImageLightbox {
-  const open = useContext(ImageLightboxContext);
-  return open ?? (() => undefined);
-}
 
 const postCardPalettes = [
   "border-slate-200 bg-white",
@@ -1723,17 +1708,22 @@ export function PostsPage({
         method: "DELETE",
         ...(attemptId ? { body: JSON.stringify({ attemptId }) } : {}),
       });
-      toast.success("评论已删除。");
-      await refreshAll();
-      // 「那年今日」面板只在挂载时拉数据，删除评论后重挂载让历史标签页同步。
-      setHistoryPanelReloadKey((key) => key + 1);
-      return true;
     } catch (caught) {
       toast.error(caught instanceof Error ? caught.message : "删除失败");
-      return false;
-    } finally {
       setBusyCommentKey("");
+      return false;
     }
+    toast.success("评论已删除。");
+    // 删除已经成功：后续整页刷新失败不能让调用方误判为删除失败而跳过评论区本地重载。
+    try {
+      await refreshAll();
+    } catch {
+      // 忽略整页刷新失败，评论区会在本地重新拉取。
+    }
+    // 「那年今日」面板只在挂载时拉数据，删除评论后重挂载让历史标签页同步。
+    setHistoryPanelReloadKey((key) => key + 1);
+    setBusyCommentKey("");
+    return true;
   }
 
   // 手动刷新一条（或一批）稿件的 QZone 指标与评论：入队刷新任务后轮询队列状态。
@@ -1754,7 +1744,10 @@ export function PostsPage({
       toast.success(result.enqueued > 0 ? "已加入刷新队列，稍候自动更新。" : "刷新任务已在队列中，请稍候。");
       let completed = attemptIds.length === 0;
       if (!completed) {
-        const statusUrl = `/api/posts/qzone-metrics/refresh-status?attemptIds=${encodeURIComponent(attemptIds.join(","))}`;
+        const attemptIdChunks: string[][] = [];
+        for (let index = 0; index < attemptIds.length; index += 40) {
+          attemptIdChunks.push(attemptIds.slice(index, index + 40));
+        }
         for (let attempt = 0; attempt < 30; attempt += 1) {
           await new Promise((resolve) => window.setTimeout(resolve, 2_000));
           try {
@@ -1763,8 +1756,18 @@ export function PostsPage({
             // 单次轮询拉取失败不打断整体流程，下一轮继续尝试。
           }
           try {
-            const status = await api<{ pendingAttemptIds: string[] }>(statusUrl);
-            if (status.pendingAttemptIds.length === 0) {
+            const pendingIds: string[] = [];
+            let allQueriesSucceeded = true;
+            for (const chunk of attemptIdChunks) {
+              const statusUrl = `/api/posts/qzone-metrics/refresh-status?attemptIds=${encodeURIComponent(chunk.join(","))}`;
+              try {
+                const status = await api<{ pendingAttemptIds: string[] }>(statusUrl);
+                pendingIds.push(...status.pendingAttemptIds);
+              } catch {
+                allQueriesSucceeded = false;
+              }
+            }
+            if (allQueriesSucceeded && pendingIds.length === 0) {
               completed = true;
               break;
             }
@@ -4662,35 +4665,6 @@ function QZoneCommentsList({
           ) : null}
         </div>
       ) : null}
-    </div>
-  );
-}
-
-function QZoneCommentImages({ images, title = "评论图片" }: { images?: string[] | undefined; title?: string }) {
-  const openLightbox = useImageLightbox();
-  if (!images || images.length === 0) {
-    return null;
-  }
-  const previewImages: PostImage[] = images.map((src) => ({ url: src }));
-  return (
-    <div className="mt-1 flex flex-wrap gap-1.5">
-      {images.map((src, index) => (
-        <button
-          key={`${src}-${index}`}
-          type="button"
-          onClick={() => openLightbox(previewImages, index, title)}
-          className="block size-16 overflow-hidden rounded-md border border-slate-200 bg-slate-100 transition hover:ring-2 hover:ring-blue-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
-          aria-label={`查看${title} ${index + 1}`}
-        >
-          <img
-            src={src}
-            alt={title}
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            className="size-full object-cover"
-          />
-        </button>
-      ))}
     </div>
   );
 }

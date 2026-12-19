@@ -25,7 +25,12 @@ const maxPreviewComments = 3;
 const previewContentMax = 18;
 
 type CommentDigestSender = {
-  sendPrivateMessageViaTenantBots(tenantId: string, userQqUin: string | bigint, message: string): Promise<boolean>;
+  sendPrivateMessageViaTenantBots(
+    tenantId: string,
+    userQqUin: string | bigint,
+    message: string,
+    excludeBotAccountId?: string,
+  ): Promise<boolean | "delivered" | "unknown" | "failed">;
 };
 
 type StoredComment = {
@@ -149,7 +154,7 @@ async function processFollowDigest(follow: FollowDigestRow, caller: CommentDiges
 
   try {
     const delivered = await caller.sendPrivateMessageViaTenantBots(follow.post.tenantId, follow.user.qqUin, message);
-    if (delivered) {
+    if (delivered === true || delivered === "delivered" || delivered === "unknown") {
       await prisma.postFollow.update({
         where: { id: follow.id },
         data: { lastPushedAt: now, lastPushedCommentCount: totalCommentCount },

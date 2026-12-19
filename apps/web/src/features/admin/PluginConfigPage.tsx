@@ -425,7 +425,7 @@ function SwitchField({ title, description, checked, disabled, onChange }: { titl
         <p className="text-sm font-medium text-slate-900">{title}</p>
         <p className="text-xs leading-5 text-slate-500">{description}</p>
       </div>
-      <Switch checked={checked} disabled={disabled} onCheckedChange={onChange} />
+      <Switch checked={checked} disabled={disabled} onCheckedChange={onChange} aria-label={title} />
     </div>
   );
 }

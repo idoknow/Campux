@@ -1800,20 +1800,24 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
   // （原子 claim 会先改写 checkedAt，此时 QZone 请求尚未返回，评论还是旧快照）。
   app.get("/api/posts/qzone-metrics/refresh-status", async (request, reply) => {
     const context = await requireReadyTenant(request, reply, "admin");
-    const query = z.object({ attemptIds: z.string().min(1).max(2000) }).parse(request.query ?? {});
+    const query = z.object({ attemptIds: z.string().min(1).max(50_000) }).parse(request.query ?? {});
     const attemptIds = Array.from(new Set(
       query.attemptIds.split(",").map((value) => value.trim()).filter(Boolean),
-    )).slice(0, 50);
+    ));
     if (attemptIds.length === 0) {
       return { pendingAttemptIds: [] };
     }
-    const attempts = await prisma.publishAttempt.findMany({
-      where: { id: { in: attemptIds }, tenantId: context.selectedTenant.id },
-      select: { id: true },
-    });
+    const foundIds: string[] = [];
+    for (let index = 0; index < attemptIds.length; index += 200) {
+      const chunk = attemptIds.slice(index, index + 200);
+      const attempts = await prisma.publishAttempt.findMany({
+        where: { id: { in: chunk }, tenantId: context.selectedTenant.id },
+        select: { id: true },
+      });
+      foundIds.push(...attempts.map((attempt) => attempt.id));
+    }
     return {
-      pendingAttemptIds: attempts
-        .map((attempt) => attempt.id)
+      pendingAttemptIds: foundIds
         .filter((attemptId) => queue.hasPending(`refreshQZonePostMetric:${attemptId}`)),
     };
   });

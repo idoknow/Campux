@@ -75,16 +75,48 @@ describe("buildQZoneSyncPlan", () => {
         qzoneCommentId: "q-parent",
         author: { displayName: "作者A", qqUin: "111111" },
       },
+      replyToRoot: { qzoneRootId: "q-root", authorQqUin: "10001" },
     });
     expect(plan).toEqual({
       kind: "publish",
       mode: "reply",
-      replyToCommentId: "q-parent",
-      replyToCommentUin: "111111",
+      replyToCommentId: "q-root",
+      replyToCommentUin: "10001",
       atUin: "111111",
       content: "@作者A 的评论收到回复（作者B）：回复内容",
       fallbackContent: "作者B(222222) 回复 作者A(111111) 的评论：回复内容",
     });
+  });
+
+  test("marks reply to synced parent without resolvable QZone root as unsupported", () => {
+    const plan = buildQZoneSyncPlan({
+      content: "回复内容",
+      author: { displayName: "作者B", qqUin: "222222" },
+      replyToId: "parent-1",
+      replyTo: {
+        status: "visible",
+        qzoneSyncState: "synced",
+        qzoneCommentId: "q-parent",
+        author: { displayName: "作者A", qqUin: "111111" },
+      },
+      replyToRoot: { qzoneRootId: null, authorQqUin: null },
+    });
+    expect(plan).toEqual({ kind: "unsupported", reason: "无法确定父评论所在的空间顶层评论" });
+  });
+
+  test("waits when parent comment is still pending sync", () => {
+    const plan = buildQZoneSyncPlan({
+      content: "回复内容",
+      author: { displayName: "作者B", qqUin: "222222" },
+      replyToId: "parent-1",
+      replyTo: {
+        status: "visible",
+        qzoneSyncState: "pending",
+        qzoneCommentId: null,
+        author: { displayName: "作者A", qqUin: "111111" },
+      },
+    });
+    expect(plan).toEqual({ kind: "wait", reason: "父评论正在同步到空间" });
   });
 
   test("marks reply to unsynced/deleted/missing parent as unsupported", () => {
@@ -233,7 +265,7 @@ describe("findPublishedCommentInSnapshot", () => {
     expect(nested?.id).toBe("r-new");
   });
 
-  test("falls back to searching all replies when parent container is missing", () => {
+  test("returns null when the intended parent container is missing", () => {
     const snapshot: QZoneComment[] = [
       comment({
         id: "parent-x",
@@ -246,6 +278,6 @@ describe("findPublishedCommentInSnapshot", () => {
       contents: ["fallback"],
       replyToCommentId: "missing-parent",
     });
-    expect(match?.id).toBe("r-found");
+    expect(match).toBeNull();
   });
 });

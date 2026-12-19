@@ -2,12 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDownIcon, LoaderIcon, MessageCircleIcon, Trash2Icon } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
+import { QZoneCommentImages } from "./qzone-comment-images";
 
 export type CommentNode = {
   id: string;
   source: "campux" | "qzone";
   authorName: string;
   content: string;
+  images?: string[];
   createdAt: string | null;
   mine: boolean;
   canDelete: boolean;
@@ -110,6 +112,9 @@ function sortCommentNodes(nodes: CommentNode[]): CommentNode[] {
 
 function insertNewComment(items: CommentNode[], comment: CommentNode, target: ReplyTarget | null): CommentNode[] {
   const nextComment: CommentNode = { ...comment, children: comment.children ?? [] };
+  if (containsComment(items, nextComment.id, nextComment.source)) {
+    return items;
+  }
   if (!target) {
     return sortCommentNodes([...items, nextComment]);
   }
@@ -150,6 +155,13 @@ function insertNewComment(items: CommentNode[], comment: CommentNode, target: Re
 
 function countComments(nodes: CommentNode[]): number {
   return nodes.reduce((total, node) => total + 1 + countComments(node.children ?? []), 0);
+}
+
+function containsComment(nodes: CommentNode[], id: string, source: CommentNode["source"]): boolean {
+  return nodes.some((node) => (
+    (node.id === id && node.source === source)
+    || containsComment(node.children ?? [], id, source)
+  ));
 }
 
 function resolveSyncLabel(node: CommentNode, qzoneSyncEnabled: boolean, canModerate: boolean): string | null {
@@ -334,6 +346,8 @@ export function CommentsPanel({
           body: JSON.stringify(payload),
         },
       );
+      // 提交成功后让仍在途的旧快照 GET 失效，避免它晚到后覆盖刚插入的新评论。
+      requestSeqRef.current += 1;
       setItems((previous) => insertNewComment(previous, data.comment, replyTarget));
       if (data.thread) {
         setThread(data.thread);
@@ -418,9 +432,19 @@ export function CommentsPanel({
             ) : null}
           </span>
         </p>
-        <p className={`whitespace-pre-wrap break-words text-xs leading-5 ${node.deleted ? "text-slate-400 line-through" : "text-slate-800"}`}>
-          {node.content || "（空）"}
-        </p>
+        {node.content ? (
+          <p className={`whitespace-pre-wrap break-words text-xs leading-5 ${node.deleted ? "text-slate-400 line-through" : "text-slate-800"}`}>
+            {node.content}
+          </p>
+        ) : node.images && node.images.length > 0 ? null : (
+          <p className={`whitespace-pre-wrap break-words text-xs leading-5 ${node.deleted ? "text-slate-400 line-through" : "text-slate-800"}`}>
+            （空）
+          </p>
+        )}
+        <QZoneCommentImages
+          images={node.images}
+          title={`${node.authorName}${isQzone ? " 的评论图片" : " 的图片"}`}
+        />
         {syncLabel ? (
           <p
             className={`mt-0.5 text-[10px] font-semibold ${syncFailed ? "text-rose-500" : "text-slate-400"}`}
@@ -513,9 +537,19 @@ export function CommentsPanel({
                         ) : null}
                         <span className="ml-auto shrink-0 self-center text-[10px] font-bold text-slate-400">已删除</span>
                       </p>
-                      <p className="whitespace-pre-wrap break-words text-xs leading-5 text-slate-400 line-through">
-                        {node.content || "（空）"}
-                      </p>
+                      {node.content ? (
+                        <p className="whitespace-pre-wrap break-words text-xs leading-5 text-slate-400 line-through">
+                          {node.content}
+                        </p>
+                      ) : node.images && node.images.length > 0 ? null : (
+                        <p className="whitespace-pre-wrap break-words text-xs leading-5 text-slate-400">
+                          （空）
+                        </p>
+                      )}
+                      <QZoneCommentImages
+                        images={node.images}
+                        title={`${node.authorName}${node.source === "qzone" ? " 的评论图片" : " 的图片"}`}
+                      />
                     </div>
                   ))}
                 </div>

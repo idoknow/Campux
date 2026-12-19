@@ -487,4 +487,25 @@ describe("qzone comment publish/reply integration", () => {
       }
     });
   });
+
+  test("does not treat messages containing 成功 inside a negative phrase as success", async () => {
+    const fetcher = (async () => new Response(JSON.stringify({ message: "发布不成功" }), { status: 200 })) as typeof fetch;
+    await withMockFetch(fetcher, async () => {
+      try {
+        await publishQZoneEmotionComment({ targetName: "墙号A", externalId: "tid-1", content: "x", cookies });
+        throw new Error("should have thrown");
+      } catch (error) {
+        expect(error).toBeInstanceOf(QZoneCommentPublishError);
+        expect((error as QZoneCommentPublishError).kind).toBe("unknown");
+      }
+    });
+  });
+
+  test("accepts explicit positive success messages without a numeric code", async () => {
+    const fetcher = (async () => new Response(JSON.stringify({ message: "操作成功" }), { status: 200 })) as typeof fetch;
+    await withMockFetch(fetcher, async () => {
+      const result = await publishQZoneEmotionComment({ targetName: "墙号A", externalId: "tid-1", content: "x", cookies });
+      expect(result.commentId).toBeNull();
+    });
+  });
 });

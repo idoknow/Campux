@@ -34,52 +34,54 @@ const state = {
 };
 
 const realPrismaModule = await import("../lib/prisma");
-mock.module("../lib/prisma", () => ({
-  prisma: {
-    tenantMetadata: {
-      findUnique: async () => ({ value: state.pluginConfig }),
-    },
-    post: {
-      findFirst: async (args: any) => (state.post && state.post.id === args.where.id ? state.post : null),
-    },
-    publishAttempt: {
-      findFirst: async (args: any) => {
-        if (args.where.id) {
-          return state.attempts.find((attempt) => attempt.id === args.where.id) ?? null;
-        }
-        return state.attempts[0] ?? null;
-      },
-    },
-    postComment: {
-      findMany: async (args: any) => {
-        if (args.where?.qzoneCommentId?.not !== undefined) {
-          return state.syncedNativeComments;
-        }
-        return state.nativeComments;
-      },
-      findUnique: async (args: any) => (state.parentComment && state.parentComment.id === args.where.id ? state.parentComment : null),
-      create: async (args: any) => {
-        state.lastCreateData = args.data;
-        return state.createdReturn ?? {
-          id: "comment-new",
-          ...args.data,
-          deletedAt: null,
-          qzoneCommentId: null,
-          syncedViaAt: null,
-          createdAt: new Date("2026-12-19T10:30:00.000Z"),
-          author: { id: state.context.user.id, displayName: state.context.user.displayName, qqUin: state.context.user.qqUin },
-        };
-      },
-    },
-    qZonePostMetric: {
-      findFirst: async () => state.metric,
-    },
-    auditLog: {
-      create: async (args: any) => {
-        state.audits.push(args.data);
-      },
+const prismaMock: any = {
+  tenantMetadata: {
+    findUnique: async () => ({ value: state.pluginConfig }),
+  },
+  post: {
+    findFirst: async (args: any) => (state.post && state.post.id === args.where.id ? state.post : null),
+  },
+  publishAttempt: {
+    findFirst: async (args: any) => {
+      if (args.where.id) {
+        return state.attempts.find((attempt) => attempt.id === args.where.id) ?? null;
+      }
+      return state.attempts[0] ?? null;
     },
   },
+  postComment: {
+    findMany: async (args: any) => {
+      if (args.where?.qzoneCommentId?.not !== undefined) {
+        return state.syncedNativeComments;
+      }
+      return state.nativeComments;
+    },
+    findUnique: async (args: any) => (state.parentComment && state.parentComment.id === args.where.id ? state.parentComment : null),
+    create: async (args: any) => {
+      state.lastCreateData = args.data;
+      return state.createdReturn ?? {
+        id: "comment-new",
+        ...args.data,
+        deletedAt: null,
+        qzoneCommentId: null,
+        syncedViaAt: null,
+        createdAt: new Date("2026-12-19T10:30:00.000Z"),
+        author: { id: state.context.user.id, displayName: state.context.user.displayName, qqUin: state.context.user.qqUin },
+      };
+    },
+  },
+  qZonePostMetric: {
+    findFirst: async () => state.metric,
+  },
+  auditLog: {
+    create: async (args: any) => {
+      state.audits.push(args.data);
+    },
+  },
+};
+prismaMock.$transaction = async (operation: any) => operation(prismaMock);
+mock.module("../lib/prisma", () => ({
+  prisma: prismaMock,
 }));
 
 mock.module("../lib/auth", () => ({

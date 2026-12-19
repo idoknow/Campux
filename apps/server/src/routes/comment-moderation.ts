@@ -241,6 +241,7 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
         status: true,
         batchItem: {
           select: {
+            batchId: true,
             batch: {
               select: {
                 items: {
@@ -273,14 +274,18 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
     // 评论挂在各墙号自己的说说上，楼层号跨墙号可能重复：按前端传入的
     // attemptId 定位被点击目标的发布记录，只在它范围内删除，避免遍历全部
     // 目标时把其他墙号同楼层号的评论误删。
+    const batchId = post.batchItem?.batchId ?? null;
     const attempt = await prisma.publishAttempt.findFirst({
       where: {
         id: attemptId,
-        postId: post.id,
         tenantId,
         status: "succeeded",
         qzoneTid: { not: null },
         publishTarget: { type: "qzone", enabled: true },
+        OR: [
+          { postId: post.id },
+          ...(batchId ? [{ batchId }] : []),
+        ],
       },
       include: {
         publishTarget: {
@@ -346,10 +351,17 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
           data: { verbose: verboseData },
         });
         await markDeletedCommentInMetrics(transaction, attempt.id, params.commentId, actorName);
-        // 墙方从 QZone 侧删除了评论：同一 attempt 内由墙号同步出去的原生评论同步隐藏，
-        // 避免网页端仍显示这条已不存在的评论（幂等：仅处理 visible）。
+        // 墙方从 QZone 侧删除了顶层评论：同一 attempt 内由墙号同步出去的原生**顶层**评论同步隐藏，
+        // 避免网页端仍显示这条已不存在的评论（QZone 楼中楼 tid 只在所属根下唯一，不能按 id 全局匹配回复）。
         const syncedNativeComments = await transaction.postComment.findMany({
-          where: { tenantId, attemptId: attempt.id, qzoneCommentId: params.commentId, status: "visible" },
+          where: {
+            tenantId,
+            attemptId: attempt.id,
+            qzoneCommentId: params.commentId,
+            status: "visible",
+            replyToId: null,
+            replyToQzoneCommentId: null,
+          },
           select: { id: true },
         });
         if (syncedNativeComments.length > 0) {
