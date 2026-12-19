@@ -63,9 +63,12 @@ export type AiRules = {
     allowedCategories?: string[] | undefined;
     tone?: string | undefined;
     strictPrivacy?: boolean | undefined;
+    ruleBasedReview?: boolean | undefined;
   } | undefined;
   /** Whether to run review assistance after a post is submitted. */
   aiReviewMode?: "off" | "shadow" | "assist" | "auto" | undefined;
+  /** 是否在人工审核时记录 AI 反馈并用于训练/校准 AI，默认开启。 */
+  aiReviewFeedbackEnabled?: boolean | undefined;
   /** 单租户同时进行的 AI 审核请求数上限（1-5）；超出的稿件排队等待，不丢弃。 */
   aiReviewConcurrency?: number | undefined;
   autoModeration?: {
@@ -156,6 +159,7 @@ const defaultAiSettings: TenantAiSettingsPayload = {
   apiKeys: [],
   rules: {
     aiReviewMode: "off",
+    aiReviewFeedbackEnabled: true,
     aiReviewConcurrency: 2,
     autoModeration: { enabled: false, globalKillSwitch: false, autoApproveEnabled: false, autoRejectEnabled: false, minimumConfidence: 0.98, autoApproveMinimumConfidence: 0.98, autoRejectMinimumConfidence: 0.99, delaySeconds: 60 },
     privatePostAiEnabled: false,
@@ -205,59 +209,62 @@ export async function readTenantAiSettings(tenantId: string, client: TenantAiSet
 export async function updateTenantAiSettings(
   tenantId: string,
   input: TenantAiSettingsUpdate,
-) {
-  const existing = await prisma.tenantAiSettings.findUnique({ where: { tenantId } });
-  const apiKeySecret = resolveApiKeySecret(existing?.apiKeySecret ?? null, input);
+): Promise<TenantAiSettingsPayload | null> {
+  const leased = await runWithActiveTenantLease(prisma, tenantId, async (transaction) => {
+    const existing = await transaction.tenantAiSettings.findUnique({ where: { tenantId } });
+    const apiKeySecret = resolveApiKeySecret(existing?.apiKeySecret ?? null, input);
 
-  const currentRules = normalizeAiRules(existing?.rules ?? {});
-  const currentProviders = currentRules.aiProviders?.length
-    ? currentRules.aiProviders
-    : [endpointFromColumns({
-        provider: existing?.provider ?? defaultAiSettings.provider,
-        baseUrl: existing?.baseUrl ?? defaultAiSettings.baseUrl,
-        model: existing?.model ?? defaultAiSettings.model,
-      })];
+    const currentRules = normalizeAiRules(existing?.rules ?? {});
+    const currentProviders = currentRules.aiProviders?.length
+      ? currentRules.aiProviders
+      : [endpointFromColumns({
+          provider: existing?.provider ?? defaultAiSettings.provider,
+          baseUrl: existing?.baseUrl ?? defaultAiSettings.baseUrl,
+          model: existing?.model ?? defaultAiSettings.model,
+        })];
 
-  // 通道列表：优先整表替换；旧字段（provider/baseUrl/model）只改主通道，保持镜像一致。
-  const baseProviders = (input.providers ? normalizeAiProviders(input.providers) : currentProviders).slice(0, AI_PROVIDERS_MAX);
-  const first = baseProviders[0] ?? defaultEndpoint;
-  const primary: AiProviderEndpoint = {
-    ...first,
-    ...(input.provider === undefined ? {} : { provider: input.provider.trim().slice(0, 80) || first.provider }),
-    ...(input.baseUrl === undefined ? {} : { baseUrl: normalizeBaseUrl(input.baseUrl) }),
-    ...(input.model === undefined ? {} : { model: input.model.trim().slice(0, AI_MODEL_MAX_LENGTH) || first.model }),
-  };
-  const providers = [primary, ...baseProviders.slice(1)];
-  const rulesInput: AiRules = { ...(input.rules ?? {}), aiProviders: providers };
+    // 通道列表：优先整表替换；旧字段（provider/baseUrl/model）只改主通道，保持镜像一致。
+    const baseProviders = (input.providers ? normalizeAiProviders(input.providers) : currentProviders).slice(0, AI_PROVIDERS_MAX);
+    const first = baseProviders[0] ?? defaultEndpoint;
+    const primary: AiProviderEndpoint = {
+      ...first,
+      ...(input.provider === undefined ? {} : { provider: input.provider.trim().slice(0, 80) || first.provider }),
+      ...(input.baseUrl === undefined ? {} : { baseUrl: normalizeBaseUrl(input.baseUrl) }),
+      ...(input.model === undefined ? {} : { model: input.model.trim().slice(0, AI_MODEL_MAX_LENGTH) || first.model }),
+    };
+    const providers = [primary, ...baseProviders.slice(1)];
+    const rulesInput: AiRules = { ...(input.rules ?? {}), aiProviders: providers };
 
-  await prisma.tenantAiSettings.upsert({
-    where: { tenantId },
-    update: {
-      ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
-      ...(input.mode === undefined ? {} : { mode: normalizeMode(input.mode) }),
-      provider: primary.provider,
-      baseUrl: primary.baseUrl,
-      model: primary.model,
-      apiKeySecret,
-      ...(input.temperature === undefined ? {} : { temperature: clampNumber(input.temperature, 0, 1, defaultAiSettings.temperature) }),
-      ...(input.timeoutSeconds === undefined ? {} : { timeoutSeconds: Math.max(5, Math.min(120, input.timeoutSeconds)) }),
-      rules: normalizeAiRules(mergeAiRules(existing?.rules, rulesInput)),
-    },
-    create: {
-      tenantId,
-      enabled: input.enabled ?? defaultAiSettings.enabled,
-      mode: normalizeMode(input.mode ?? defaultAiSettings.mode),
-      provider: primary.provider,
-      baseUrl: primary.baseUrl,
-      model: primary.model,
-      apiKeySecret,
-      temperature: clampNumber(input.temperature ?? defaultAiSettings.temperature, 0, 1, defaultAiSettings.temperature),
-      timeoutSeconds: Math.max(5, Math.min(120, input.timeoutSeconds ?? defaultAiSettings.timeoutSeconds)),
-      rules: normalizeAiRules(rulesInput),
-    },
+    await transaction.tenantAiSettings.upsert({
+      where: { tenantId },
+      update: {
+        ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
+        ...(input.mode === undefined ? {} : { mode: normalizeMode(input.mode) }),
+        provider: primary.provider,
+        baseUrl: primary.baseUrl,
+        model: primary.model,
+        apiKeySecret,
+        ...(input.temperature === undefined ? {} : { temperature: clampNumber(input.temperature, 0, 1, defaultAiSettings.temperature) }),
+        ...(input.timeoutSeconds === undefined ? {} : { timeoutSeconds: Math.max(5, Math.min(120, input.timeoutSeconds)) }),
+        rules: normalizeAiRules(mergeAiRules(existing?.rules, rulesInput)),
+      },
+      create: {
+        tenantId,
+        enabled: input.enabled ?? defaultAiSettings.enabled,
+        mode: normalizeMode(input.mode ?? defaultAiSettings.mode),
+        provider: primary.provider,
+        baseUrl: primary.baseUrl,
+        model: primary.model,
+        apiKeySecret,
+        temperature: clampNumber(input.temperature ?? defaultAiSettings.temperature, 0, 1, defaultAiSettings.temperature),
+        timeoutSeconds: Math.max(5, Math.min(120, input.timeoutSeconds ?? defaultAiSettings.timeoutSeconds)),
+        rules: normalizeAiRules(rulesInput),
+      },
+    });
+
+    return readTenantAiSettings(tenantId, transaction);
   });
-
-  return readTenantAiSettings(tenantId);
+  return leased.active ? leased.value : null;
 }
 
 export async function testTenantAiSettings(
@@ -571,6 +578,7 @@ export function normalizeAiRules(value: unknown): AiRules {
     aiProviders: normalizeAiProviders(candidate.aiProviders),
     privatePostAiEnabled: typeof candidate.privatePostAiEnabled === "boolean" ? candidate.privatePostAiEnabled : defaultAiSettings.rules.privatePostAiEnabled,
     aiReviewMode: candidate.aiReviewMode === "shadow" || candidate.aiReviewMode === "assist" || candidate.aiReviewMode === "auto" ? candidate.aiReviewMode : "off",
+    aiReviewFeedbackEnabled: candidate.aiReviewFeedbackEnabled !== false,
     aiReviewConcurrency: normalizeNumber(candidate.aiReviewConcurrency, 1, 5, defaultAiSettings.rules.aiReviewConcurrency ?? 2),
     autoModeration: normalizeAutoModeration(candidate.autoModeration),
     aiReviewRules: normalizeAiReviewRules(candidate.aiReviewRules),
@@ -598,13 +606,14 @@ function normalizeAutoModeration(value: unknown): NonNullable<AiRules["autoModer
 }
 
 function normalizeAiReviewRules(value: unknown): NonNullable<AiRules["aiReviewRules"]> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return { blockedPatterns: [], allowedCategories: [], tone: "", strictPrivacy: true };
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { blockedPatterns: [], allowedCategories: [], tone: "", strictPrivacy: true, ruleBasedReview: false };
   const candidate = value as Record<string, unknown>;
   return {
     blockedPatterns: normalizeStringArray(candidate.blockedPatterns).slice(0, 100).map((item) => item.slice(0, 160)),
     allowedCategories: normalizeStringArray(candidate.allowedCategories).slice(0, 40).map((item) => item.slice(0, 80)),
     tone: typeof candidate.tone === "string" ? candidate.tone.trim().slice(0, 500) : "",
     strictPrivacy: candidate.strictPrivacy !== false,
+    ruleBasedReview: candidate.ruleBasedReview === true,
   };
 }
 

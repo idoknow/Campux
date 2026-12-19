@@ -752,8 +752,11 @@ export type AiRules = {
     allowedCategories?: string[] | undefined;
     tone?: string | undefined;
     strictPrivacy?: boolean | undefined;
+    ruleBasedReview?: boolean | undefined;
   };
   aiReviewMode?: "off" | "shadow" | "assist" | "auto";
+  /** 是否在人工审核时记录 AI 反馈并用于训练/校准 AI，默认开启 */
+  aiReviewFeedbackEnabled?: boolean;
   /** 单租户同时进行的 AI 审核请求数上限（1-5） */
   aiReviewConcurrency?: number;
   autoModeration: { enabled?: boolean | undefined; globalKillSwitch?: boolean | undefined; autoApproveEnabled?: boolean | undefined; autoRejectEnabled?: boolean | undefined; minimumConfidence?: number | undefined; autoApproveMinimumConfidence?: number | undefined; autoRejectMinimumConfidence?: number | undefined; delaySeconds?: number | undefined; };

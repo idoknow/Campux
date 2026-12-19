@@ -168,6 +168,7 @@ export function AppShell({
                   posts={posts}
                   currentRole={me.currentMembership.role}
                   activeTab={postsTab}
+                  visible={activeTab === "posts"}
                   minePagination={postsPagination}
                   mineLoading={dataLoading}
                   autoFollowOwnPosts={me.user.autoFollowOwnPosts}

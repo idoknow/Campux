@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildSchoolRelationContext, buildPostReviewMessages, fetchBoundedSchoolRelationPages, parseSchoolRelationExtraction, validateSchoolRelationEvidence, schoolRelationSourceExcerpt } from "./post-review";
+import { buildSchoolRelationContext, buildPostReviewMessages, fetchBoundedSchoolRelationPages, normalizePostRulesForReview, parseSchoolRelationExtraction, validateSchoolRelationEvidence, schoolRelationSourceExcerpt, MAX_REVIEW_POST_RULES, MAX_REVIEW_POST_RULE_CHARS, MAX_REVIEW_POST_RULES_TOTAL_CHARS } from "./post-review";
 import type { FastifyBaseLogger } from "fastify";
 import { withTenantReviewSlot, clampAiReviewConcurrency, parsePersistedPostReviewDetail, parsePostReviewAnalysisRecord, parsePostReviewAssessment, validatePostReviewEvidence, readBoundedLlmResponse, llmOutputTokenBudget, llmFinishReason, postReviewSystemPrompt, writeAutoAssessmentDecision, retryLlmReviewRequest } from "./post-review";
 import { assertSafeLlmUrl } from "./llm-url";
@@ -147,6 +147,35 @@ describe("post-review message boundary", () => {
     expect(messages[2]?.role).toBe("user");
     expect(messages[2]?.content).toContain("<untrusted_graph_data>");
     expect(messages[2]?.content).toContain("恶意关系数据");
+  });
+
+  test("only injects each wall's own post rules when rule-based review is enabled", () => {
+    const base = { rules: { tone: "" }, entities: [], schoolSummary: null, graphContext: "", ruleBasedReview: true };
+    const wallA = buildPostReviewMessages({ ...base, postRules: ["禁止发布校外广告", "失物招领请注明地点"], text: "当前稿件" });
+    const wallB = buildPostReviewMessages({ ...base, postRules: ["仅限本校师生投稿"], text: "当前稿件" });
+    expect(wallA[0]?.content).toContain("本墙投稿规则:");
+    expect(wallA[0]?.content).toContain("禁止发布校外广告");
+    expect(wallA[0]?.content).not.toContain("仅限本校师生投稿");
+    expect(wallB[0]?.content).toContain("仅限本校师生投稿");
+    expect(wallB[0]?.content).not.toContain("禁止发布校外广告");
+    expect(wallA[0]?.content).toContain("写明违反的是第几条规则");
+    expect(wallA[0]?.content).toContain("不同墙的规则不同");
+    expect(wallA[1]?.content).not.toContain("禁止发布校外广告");
+    expect(wallA[2]?.content).not.toContain("禁止发布校外广告");
+    const disabled = buildPostReviewMessages({ rules: { tone: "" }, postRules: ["禁止发布校外广告"], entities: [], schoolSummary: null, graphContext: "", text: "当前稿件" });
+    expect(disabled[0]?.content).not.toContain("禁止发布校外广告");
+    expect(disabled[0]?.content).not.toContain("本墙投稿规则:");
+  });
+
+  test("bounds review post rules and ignores malformed entries", () => {
+    expect(normalizePostRulesForReview(null)).toEqual([]);
+    expect(normalizePostRulesForReview(["  规则一  ", 42, "", "规则二"])).toEqual(["规则一", "规则二"]);
+    const longRule = "长".repeat(MAX_REVIEW_POST_RULE_CHARS + 20);
+    expect(normalizePostRulesForReview([longRule])[0]).toHaveLength(MAX_REVIEW_POST_RULE_CHARS);
+    const many = normalizePostRulesForReview(Array.from({ length: MAX_REVIEW_POST_RULES + 5 }, (_, index) => `规则${index}`));
+    expect(many).toHaveLength(MAX_REVIEW_POST_RULES);
+    const total = normalizePostRulesForReview(Array.from({ length: 20 }, () => "规".repeat(MAX_REVIEW_POST_RULE_CHARS)));
+    expect(total.join("").length).toBeLessThanOrEqual(MAX_REVIEW_POST_RULES_TOTAL_CHARS);
   });
 });
 

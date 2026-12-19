@@ -139,7 +139,9 @@ async function executeDueDecision(item: DueDecision & { action: string | null },
       // Re-assess every staged decision against the current policy, current post
       // body and current feedback calibration. Stale
       // decisions never execute merely because their delay has elapsed.
-      const feedback = await tx.aiFeedback.findMany({ where: { tenantId: item.tenantId, humanAction: { not: "" }, aiAction: { not: "" } }, select: { humanAction: true, aiAction: true, matched: true, categories: true } });
+      const feedback = settings.rules.aiReviewFeedbackEnabled === false
+        ? []
+        : await tx.aiFeedback.findMany({ where: { tenantId: item.tenantId, humanAction: { not: "" }, aiAction: { not: "" } }, select: { humanAction: true, aiAction: true, matched: true, categories: true } });
       const labeled = feedback.flatMap((entry) => {
         const value: unknown = (entry as typeof entry & { categories?: unknown }).categories;
         return Array.isArray(value) && value.every((category): category is string => typeof category === "string") ? [{ entry, categories: value }] : [];
