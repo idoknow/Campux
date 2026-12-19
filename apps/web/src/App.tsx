@@ -387,6 +387,14 @@ export function App() {
         api<{ posts: PostItem[]; pagination: Pagination }>(`/api/posts/mine?page=${page}&limit=${postsPagination.limit}`),
       ]);
       setMetadata(metadataData);
+      // 管理员可能删除了草稿里选中的颜色/字体预设：metadata 一到就清掉失效值，
+      // 避免投稿时反复 400「请刷新页面后重试」而刷新又恢复同一个失效值。
+      const validBgColors = new Set((metadataData.availableBgColors ?? []).map((preset) => preset.value));
+      const validTextColors = new Set((metadataData.availableTextColors ?? []).map((preset) => preset.value));
+      const validFonts = new Set(metadataData.availableFonts ?? []);
+      setPostBgColor((current) => current && !validBgColors.has(current) ? "" : current);
+      setPostTextColor((current) => current && !validTextColors.has(current) ? "" : current);
+      setPostFont((current) => current && !validFonts.has(current) ? "" : current);
       setPosts(postsData.posts);
       setPostsPagination(postsData.pagination);
       setPostsPage(postsData.pagination.page);

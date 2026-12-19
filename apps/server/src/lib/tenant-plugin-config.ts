@@ -17,6 +17,14 @@ const colorPresetSchema = z.object({
   hex: z.string().regex(/^#[0-9a-fA-F]{6}$/),
 });
 
+const colorPresetListSchema = z
+  .array(colorPresetSchema)
+  .max(COLOR_PRESET_MAX_COUNT)
+  .refine(
+    (presets) => new Set(presets.map((preset) => preset.value)).size === presets.length,
+    { message: "颜色预设的 value 不能重复" },
+  );
+
 export const tenantPluginConfigSchema = z.object({
   markdownRender: z
     .object({ enabled: z.boolean() })
@@ -24,8 +32,8 @@ export const tenantPluginConfigSchema = z.object({
   colorSelection: z
     .object({
       enabled: z.boolean(),
-      backgroundColors: z.array(colorPresetSchema).max(COLOR_PRESET_MAX_COUNT).default([]),
-      textColors: z.array(colorPresetSchema).max(COLOR_PRESET_MAX_COUNT).default([]),
+      backgroundColors: colorPresetListSchema.default([]),
+      textColors: colorPresetListSchema.default([]),
     })
     .default({ enabled: false, backgroundColors: [], textColors: [] }),
   fontSelection: z
@@ -227,6 +235,20 @@ export const defaultTenantPluginConfig: TenantPluginConfig = {
   guestSubmission: { enabled: false },
 };
 
+/** 旧数据里可能存在重复 value 的颜色预设：读取时按首个保留去重。 */
+function dedupeColorPresetsByValue(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  const seen = new Set<string>();
+  return value.filter((item) => {
+    if (!item || typeof item !== "object") return true;
+    const key = (item as { value?: unknown }).value;
+    if (typeof key !== "string") return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export function parseTenantPluginConfig(value: unknown): TenantPluginConfig {
   if (value === null || value === undefined || typeof value !== "object" || Array.isArray(value)) {
     return structuredClone(defaultTenantPluginConfig);
@@ -234,6 +256,14 @@ export function parseTenantPluginConfig(value: unknown): TenantPluginConfig {
   // 兼容旧版持久化的 { filename } 结构：迁移为 { id }，无 svg 字段。
   const maybeLegacy = value as Record<string, unknown>;
   const normalized: Record<string, unknown> = { ...maybeLegacy };
+  const colorSelection = maybeLegacy.colorSelection as Record<string, unknown> | undefined;
+  if (colorSelection && typeof colorSelection === "object" && !Array.isArray(colorSelection)) {
+    normalized.colorSelection = {
+      ...colorSelection,
+      backgroundColors: dedupeColorPresetsByValue(colorSelection.backgroundColors),
+      textColors: dedupeColorPresetsByValue(colorSelection.textColors),
+    };
+  }
   const anonymousAvatar = maybeLegacy.anonymousAvatar as Record<string, unknown> | undefined;
   if (anonymousAvatar && Array.isArray(anonymousAvatar.items)) {
     normalized.anonymousAvatar = {
