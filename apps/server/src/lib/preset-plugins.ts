@@ -26,6 +26,7 @@ export type PresetPluginId =
   | "graduation"
   | "todayInHistory"
   | "heatBoard"
+  | "webComments"
   | "commentManagement"
   | "lingling"
   | "guestSubmission";
@@ -159,6 +160,15 @@ export const PRESET_PLUGINS: PresetPluginEntry[] = [
     required: ["config:read", "db:read", "db:write", "tenant:data", "user:data"],
     riskLevel: "medium",
     rationale: "开启后服务页新增热榜入口，投稿页可选话题；热度读取已发布稿件与话题关联，话题写入 tenant:data。",
+  },
+  {
+    id: "webComments",
+    name: "campux-plugin-web-comments",
+    version: "1.0.0",
+    description: "网页评论：已发布稿件卡片出现网页评论区，可选将网页评论单向同步到 QQ 空间",
+    required: ["config:read", "db:read", "db:write", "tenant:data", "user:data"],
+    riskLevel: "medium",
+    rationale: "开启后用户可在网页发表评论与回复，并读写评论数据；开启同步时会代表墙号在 QQ 空间发表/回复/删除评论，属于对外可见的写操作。",
   },
   {
     id: "commentManagement",

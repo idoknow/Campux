@@ -191,6 +191,8 @@ function normalizeMetadata(entries: Array<{ key: string; value: unknown }>) {
     heatBoardMaxTagCount: 5,
     enableCommentManagement: false,
     allowUserDeleteOwnPostComments: false,
+    enableWebComments: false,
+    enableCommentQzoneSync: false,
     enableLingling: false,
     enableGuestSubmission: false,
   };
@@ -308,6 +310,9 @@ async function readPublicMetadata(tenantId: string, includeAdminLimits = false) 
     metadata.enableCommentManagement = pluginConfig.commentManagement.enabled;
     metadata.allowUserDeleteOwnPostComments = pluginConfig.commentManagement.enabled
       && pluginConfig.commentManagement.allowUserDeleteOwnPostComments;
+    metadata.enableWebComments = pluginConfig.webComments.enabled;
+    metadata.enableCommentQzoneSync = pluginConfig.webComments.enabled
+      && pluginConfig.webComments.qzoneSyncEnabled;
     // 吉祥萌宠：未启用时服务页入口与侧边栏/页头 Live2D 小狗隐藏。
     metadata.enableLingling = pluginConfig.lingling.enabled;
     metadata.enableGuestSubmission = pluginConfig.guestSubmission.enabled;

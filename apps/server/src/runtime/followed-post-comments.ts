@@ -25,7 +25,12 @@ const maxPreviewComments = 3;
 const previewContentMax = 18;
 
 type CommentDigestSender = {
-  sendPrivateMessageViaTenantBots(tenantId: string, userQqUin: string | bigint, message: string): Promise<boolean>;
+  sendPrivateMessageViaTenantBots(
+    tenantId: string,
+    userQqUin: string | bigint,
+    message: string,
+    excludeBotAccountId?: string,
+  ): Promise<boolean | "delivered" | "unknown" | "failed">;
 };
 
 type StoredComment = {
@@ -41,9 +46,9 @@ export function registerFollowedPostCommentScheduler({ caller, logger }: { calle
     if (!isBeijingPushHour(now)) {
       return;
     }
-    const pushed = await pushFollowedPostCommentDigests(caller, logger, now);
-    if (pushed > 0) {
-      logger.info({ count: pushed }, "followed post comment digest pushed");
+    const result = await pushFollowedPostCommentDigests(caller, logger, now);
+    if (result.pushed > 0 || result.uncertain > 0) {
+      logger.info({ pushed: result.pushed, uncertain: result.uncertain }, "followed post comment digest processed");
     }
   }
 
@@ -122,12 +127,16 @@ async function filterFollowerDigestsByNotifySwitch<T extends { post: { tenantId:
   return follows.filter((follow) => !disabledTenantIds.has(follow.post.tenantId));
 }
 
+type FollowDigestOutcome = "pushed" | "uncertain" | "none" | "failed";
+
 /**
- * Sends (or advances the marker for) a single follow's comment digest. Returns
- * true only when a message was actually delivered. Shared by the twice-daily
- * scheduler and the manual single-post push endpoint so both behave identically.
+ * Sends (or advances the marker for) a single follow's comment digest. Shared by
+ * the twice-daily scheduler and the manual single-post push endpoint so both
+ * behave identically. `uncertain` means the message may have reached the user
+ * (timeout/disconnect): the baseline still advances to avoid duplicate resends,
+ * but the send is not counted as a confirmed push.
  */
-async function processFollowDigest(follow: FollowDigestRow, caller: CommentDigestSender, logger: FastifyBaseLogger, now: Date): Promise<boolean> {
+async function processFollowDigest(follow: FollowDigestRow, caller: CommentDigestSender, logger: FastifyBaseLogger, now: Date): Promise<FollowDigestOutcome> {
   const metrics = follow.post.qzonePostMetrics;
   const totalCommentCount = metrics.reduce((sum, metric) => sum + (metric.commentCount ?? 0), 0);
   const previous = follow.lastPushedCommentCount;
@@ -141,7 +150,7 @@ async function processFollowDigest(follow: FollowDigestRow, caller: CommentDiges
       where: { id: follow.id },
       data: { lastPushedAt: now, lastPushedCommentCount: Math.max(totalCommentCount, 0) },
     }).catch((error) => logger.warn({ error, followId: follow.id }, "failed to advance follow slot marker"));
-    return false;
+    return "none";
   }
 
   const previews = collectCommentPreviews(metrics.map((metric) => metric.comments));
@@ -149,18 +158,22 @@ async function processFollowDigest(follow: FollowDigestRow, caller: CommentDiges
 
   try {
     const delivered = await caller.sendPrivateMessageViaTenantBots(follow.post.tenantId, follow.user.qqUin, message);
-    if (delivered) {
+    if (delivered === true || delivered === "delivered" || delivered === "unknown") {
       await prisma.postFollow.update({
         where: { id: follow.id },
         data: { lastPushedAt: now, lastPushedCommentCount: totalCommentCount },
       });
-      return true;
+      if (delivered === "unknown") {
+        logger.warn({ followId: follow.id, postId: follow.post.id }, "followed post comment digest delivery uncertain; baseline advanced");
+        return "uncertain";
+      }
+      return "pushed";
     }
     logger.debug({ followId: follow.id, postId: follow.post.id }, "followed post comment digest not delivered, no online bot");
-    return false;
+    return "failed";
   } catch (error) {
     logger.warn({ error, followId: follow.id, postId: follow.post.id }, "followed post comment digest send failed");
-    return false;
+    return "failed";
   }
 }
 
@@ -178,18 +191,22 @@ export async function pushFollowedPostCommentDigests(caller: CommentDigestSender
   }));
 
   let pushed = 0;
+  let uncertain = 0;
   let spacingIndex = 0;
   for (const follow of follows) {
     if (spacingIndex > 0) {
       await delay(perUserSpacingMs);
     }
     spacingIndex += 1;
-    if (await processFollowDigest(follow, caller, logger, now)) {
+    const outcome = await processFollowDigest(follow, caller, logger, now);
+    if (outcome === "pushed") {
       pushed += 1;
+    } else if (outcome === "uncertain") {
+      uncertain += 1;
     }
   }
 
-  return pushed;
+  return { pushed, uncertain };
 }
 
 /**
@@ -213,18 +230,22 @@ export async function pushFollowedPostCommentDigestForPost(postId: string, calle
   }));
 
   let pushed = 0;
+  let uncertain = 0;
   let spacingIndex = 0;
   for (const follow of follows) {
     if (spacingIndex > 0) {
       await delay(perUserSpacingMs);
     }
     spacingIndex += 1;
-    if (await processFollowDigest(follow, caller, logger, now)) {
+    const outcome = await processFollowDigest(follow, caller, logger, now);
+    if (outcome === "pushed") {
       pushed += 1;
+    } else if (outcome === "uncertain") {
+      uncertain += 1;
     }
   }
 
-  return { follows: follows.length, pushed };
+  return { follows: follows.length, pushed, uncertain };
 }
 
 export function collectCommentPreviews(rawColumns: unknown[]): string[] {

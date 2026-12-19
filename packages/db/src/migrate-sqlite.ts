@@ -33,6 +33,7 @@ const MANUAL_PUBLISH_RECORD_MIGRATION_NAME = "20261122150000_add_manual_publish_
 const EMAIL_VERIFY_USER_MERGE_MIGRATION_NAME = "20261122170000_add_email_verification_and_user_merge";
 const MERGE_PROMPT_DISMISSED_MIGRATION_NAME = "20261128170000_add_merge_prompt_dismissed";
 const PLATFORM_OAUTH_CLIENT_MIGRATION_NAME = "20261205180000_platform_level_oauth_clients";
+const POST_COMMENT_MIGRATION_NAME = "20261219120000_add_post_comment";
 const AUTO_MODERATION_SCHEDULE_MIGRATION_NAME = "20261024120000_ai_auto_moderation_schedule_quota";
 const PRIVATE_FORWARD_GROUP_MIGRATION_NAME = "20261029120000_add_private_forward_group";
 const TENANT_PUBLISH_QUOTA_MIGRATION_NAME = "20261027120000_durable_tenant_publish_quota_reservations";
@@ -161,6 +162,116 @@ function applyReviewQueueReminderClaimSqliteMigration(
 }
 
 const REVIEW_QUEUE_REMINDER_CLAIM_MIGRATION_NAME = "20261218170000_add_review_queue_reminder_claim";
+
+function ensurePostCommentReconcileColumns(db: Database): void {
+  const columns = new Set(
+    (db.query(`PRAGMA table_info("PostComment")`).all() as Array<{ name: string }>).map((column) => column.name),
+  );
+  const additions: Array<[string, string]> = [
+    ["qzoneSyncPhase", "TEXT"],
+    ["qzoneSyncSubmittedContent", "TEXT"],
+    ["qzoneSyncExcludedIds", "JSONB"],
+    ["qzoneSyncResolvedId", "TEXT"],
+  ];
+  for (const [name, type] of additions) {
+    if (!columns.has(name)) {
+      db.exec(`ALTER TABLE "PostComment" ADD COLUMN "${name}" ${type}`);
+    }
+  }
+}
+
+function applyPostCommentSqliteMigration(
+  db: Database,
+  doneNames: Set<string>,
+  applied: string[],
+  skipped: string[],
+  logger: SqliteMigrateLogger,
+): void {
+  const tenantTable = db
+    .query(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'Tenant'`)
+    .get() as { present: number } | null;
+  const postTable = db
+    .query(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'Post'`)
+    .get() as { present: number } | null;
+  if (!tenantTable || !postTable) return;
+
+  const existingTable = db
+    .query(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'PostComment'`)
+    .get() as { present: number } | null;
+  if (existingTable) {
+    ensurePostCommentReconcileColumns(db);
+  }
+  if (doneNames.has(POST_COMMENT_MIGRATION_NAME)) {
+    skipped.push(POST_COMMENT_MIGRATION_NAME);
+    return;
+  }
+  if (existingTable) {
+    db.run(
+      `INSERT INTO "_prisma_migrations"
+         ("id","checksum","migration_name","started_at","finished_at","applied_steps_count")
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)`,
+      [randomUUID(), checksumOf("post comment table already present"), POST_COMMENT_MIGRATION_NAME],
+    );
+    doneNames.add(POST_COMMENT_MIGRATION_NAME);
+    skipped.push(POST_COMMENT_MIGRATION_NAME);
+    return;
+  }
+
+  logger.info({ migration: POST_COMMENT_MIGRATION_NAME }, "applying sqlite incremental migration");
+  db.exec("BEGIN");
+  try {
+    db.exec(`CREATE TABLE "PostComment" (
+      "id" TEXT NOT NULL PRIMARY KEY,
+      "tenantId" TEXT NOT NULL,
+      "postId" TEXT NOT NULL,
+      "attemptId" TEXT,
+      "authorUserId" TEXT NOT NULL,
+      "content" TEXT NOT NULL,
+      "replyToId" TEXT,
+      "replyToQzoneCommentId" TEXT,
+      "status" TEXT NOT NULL DEFAULT 'visible',
+      "deletedAt" DATETIME,
+      "deletedById" TEXT,
+      "qzoneSyncState" TEXT NOT NULL DEFAULT 'none',
+      "qzoneSyncError" TEXT,
+      "qzoneSyncPhase" TEXT,
+      "qzoneSyncSubmittedContent" TEXT,
+      "qzoneSyncExcludedIds" JSONB,
+      "qzoneSyncResolvedId" TEXT,
+      "qzoneCommentId" TEXT,
+      "syncedViaAt" BOOLEAN,
+      "syncAttempts" INTEGER NOT NULL DEFAULT 0,
+      "notifiedReplyIds" JSONB,
+      "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updatedAt" DATETIME NOT NULL,
+      CONSTRAINT "PostComment_postId_fkey" FOREIGN KEY ("postId") REFERENCES "Post" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+      CONSTRAINT "PostComment_authorUserId_fkey" FOREIGN KEY ("authorUserId") REFERENCES "User" ("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+      CONSTRAINT "PostComment_replyToId_fkey" FOREIGN KEY ("replyToId") REFERENCES "PostComment" ("id") ON DELETE SET NULL ON UPDATE CASCADE
+    )`);
+    db.exec(`CREATE INDEX "PostComment_tenantId_attemptId_createdAt_idx" ON "PostComment"("tenantId", "attemptId", "createdAt")`);
+    db.exec(`CREATE INDEX "PostComment_postId_attemptId_createdAt_idx" ON "PostComment"("postId", "attemptId", "createdAt")`);
+    db.exec(`CREATE INDEX "PostComment_attemptId_qzoneCommentId_idx" ON "PostComment"("attemptId", "qzoneCommentId")`);
+    db.exec(`CREATE INDEX "PostComment_qzoneSyncState_idx" ON "PostComment"("qzoneSyncState")`);
+    db.run(
+      `INSERT INTO "_prisma_migrations"
+         ("id","checksum","migration_name","started_at","finished_at","applied_steps_count")
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)`,
+      [
+        randomUUID(),
+        checksumOf("create post comment table and indexes"),
+        POST_COMMENT_MIGRATION_NAME,
+      ],
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+
+  doneNames.add(POST_COMMENT_MIGRATION_NAME);
+  applied.push(POST_COMMENT_MIGRATION_NAME);
+  logger.info({ migration: POST_COMMENT_MIGRATION_NAME }, "sqlite incremental migration applied");
+}
 
 function applyFirstPrivateMessageSqliteMigration(
   db: Database,
@@ -1510,7 +1621,7 @@ export function applySqliteBaseline(
       // When the baseline was just applied fresh, the incremental migrations
       // are already embedded in the baseline schema. Record them as done so
       // they are skipped below.
-      for (const name of [FIRST_PRIVATE_MESSAGE_MIGRATION_NAME, LAST_PUBLISH_STARTED_AT_MIGRATION_NAME, REVIEW_QUEUE_REMINDER_AT_ALL_MIGRATION_NAME, VOTING_CAMPAIGNS_MIGRATION_NAME, CAMPAIGN_ADMIN_ONLY_MIGRATION_NAME, BROADCAST_NOTIFICATIONS_MIGRATION_NAME, TENANT_FEEDBACK_MIGRATION_NAME, TENANT_FEEDBACK_MESSAGES_MIGRATION_NAME, PLATFORM_FEEDBACK_MIGRATION_NAME, USER_GRADUATION_MIGRATION_NAME, POST_PENDING_TAGS_MIGRATION_NAME, MANUAL_PUBLISH_RECORD_MIGRATION_NAME, EMAIL_VERIFY_USER_MERGE_MIGRATION_NAME, MERGE_PROMPT_DISMISSED_MIGRATION_NAME, PLATFORM_OAUTH_CLIENT_MIGRATION_NAME, TENANT_PUBLISH_QUOTA_MIGRATION_NAME, SCHOOL_RELATIONS_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTIONS_MIGRATION_NAME, SCHOOL_ENTITY_ALIASES_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTION_CURSOR_MIGRATION_NAME]) {
+      for (const name of [FIRST_PRIVATE_MESSAGE_MIGRATION_NAME, LAST_PUBLISH_STARTED_AT_MIGRATION_NAME, REVIEW_QUEUE_REMINDER_AT_ALL_MIGRATION_NAME, VOTING_CAMPAIGNS_MIGRATION_NAME, CAMPAIGN_ADMIN_ONLY_MIGRATION_NAME, BROADCAST_NOTIFICATIONS_MIGRATION_NAME, TENANT_FEEDBACK_MIGRATION_NAME, TENANT_FEEDBACK_MESSAGES_MIGRATION_NAME, PLATFORM_FEEDBACK_MIGRATION_NAME, USER_GRADUATION_MIGRATION_NAME, POST_PENDING_TAGS_MIGRATION_NAME, MANUAL_PUBLISH_RECORD_MIGRATION_NAME, EMAIL_VERIFY_USER_MERGE_MIGRATION_NAME, MERGE_PROMPT_DISMISSED_MIGRATION_NAME, PLATFORM_OAUTH_CLIENT_MIGRATION_NAME, TENANT_PUBLISH_QUOTA_MIGRATION_NAME, SCHOOL_RELATIONS_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTIONS_MIGRATION_NAME, SCHOOL_ENTITY_ALIASES_MIGRATION_NAME, SCHOOL_RELATION_EXTRACTION_CURSOR_MIGRATION_NAME, POST_COMMENT_MIGRATION_NAME]) {
         if (!doneNames.has(name)) {
           doneNames.add(name);
           skipped.push(name);
@@ -1548,6 +1659,7 @@ export function applySqliteBaseline(
     applySchoolEntityAliasesSqliteMigration(db, doneNames, applied, skipped, logger);
     applySchoolRelationExtractionCursorSqliteMigration(db, doneNames, applied, skipped, logger);
     applyPlatformLevelOAuthClientSqliteMigration(db, doneNames, applied, skipped, logger);
+    applyPostCommentSqliteMigration(db, doneNames, applied, skipped, logger);
     return { applied, skipped };
   } finally {
     db.close();

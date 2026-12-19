@@ -95,6 +95,10 @@ async function cancelPendingAutoDecisions(transaction: Parameters<Parameters<typ
   return result.count;
 }
 
+function isAiReviewEnabled(settings: Awaited<ReturnType<typeof readTenantAiSettings>>): boolean {
+  return settings.enabled && settings.mode === "llm" && settings.apiKeyConfigured && (settings.rules.aiReviewMode ?? "off") !== "off";
+}
+
 export function registerReviewRoutes(app: FastifyInstance, queue: RuntimeQueue, oneBot?: OneBotRuntime) {
   app.get("/api/review/posts", async (request, reply) => {
     const context = await requireReadyTenant(request, reply, "reviewer");
@@ -226,13 +230,14 @@ export function registerReviewRoutes(app: FastifyInstance, queue: RuntimeQueue, 
       })),
       pagination: toPagination(query.page, query.limit, total),
       aiFeedbackEnabled: aiSettings.rules.aiReviewFeedbackEnabled !== false,
+      aiReviewEnabled: isAiReviewEnabled(aiSettings),
     };
   });
 
   app.get("/api/review/ai-feedback/availability", async (request, reply) => {
     const context = await requireReadyTenant(request, reply, "reviewer");
     const settings = await readTenantAiSettings(context.selectedTenant.id);
-    return { enabled: settings.rules.aiReviewFeedbackEnabled !== false };
+    return { enabled: settings.rules.aiReviewFeedbackEnabled !== false, aiReviewEnabled: isAiReviewEnabled(settings) };
   });
 
   app.post("/api/review/ai-feedback/:analysisId", async (request, reply) => {

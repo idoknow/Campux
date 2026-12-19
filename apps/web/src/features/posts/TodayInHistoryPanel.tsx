@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type { PublishedFeedItem } from "@/types/app";
 import { EmptyCard, LoadingBlock } from "@/components/app/utility";
@@ -18,25 +18,35 @@ type TodayInHistoryResponse = {
 
 export function TodayInHistoryPanel({
   renderItem,
+  reloadKey = 0,
 }: {
   renderItem: (item: PublishedFeedItem) => React.ReactNode;
+  /** 递增时后台重拉数据；不进入 loading 分支，避免卸载已挂载的评论面板与草稿。 */
+  reloadKey?: number;
 }) {
   const [data, setData] = useState<TodayInHistoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const hasLoadedRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setError(null);
+    if (!hasLoadedRef.current) {
+      setLoading(true);
+      setError(null);
+    }
     api<TodayInHistoryResponse>("/api/posts/today-in-history")
       .then((response) => {
         if (cancelled) return;
+        hasLoadedRef.current = true;
         setData(response);
+        setError(null);
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setError(caught instanceof Error ? caught.message : "加载失败，请稍后再试");
+        if (!hasLoadedRef.current) {
+          setError(caught instanceof Error ? caught.message : "加载失败，请稍后再试");
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -44,7 +54,7 @@ export function TodayInHistoryPanel({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadKey]);
 
   if (loading) {
     return <LoadingBlock title="正在翻找历史上的今天..." />;

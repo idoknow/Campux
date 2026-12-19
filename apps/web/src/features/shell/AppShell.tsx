@@ -179,6 +179,8 @@ export function AppShell({
                   enableTodayInHistory={metadata.enableTodayInHistory}
                   enableCommentManagement={metadata.enableCommentManagement}
                   allowUserDeleteOwnPostComments={metadata.allowUserDeleteOwnPostComments}
+                  enableWebComments={metadata.enableWebComments}
+                  enableCommentQzoneSync={metadata.enableCommentQzoneSync}
                   onMinePageChange={onPostsPageChange}
                   onTabChange={onPostsTabChange}
                   onRefresh={onRefreshTenantData}

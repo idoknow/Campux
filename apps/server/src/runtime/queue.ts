@@ -5,7 +5,9 @@ export type RuntimeJobName =
   | "notifyPostCancelled"
   | "notifyReviewResult"
   | "publishPost"
-  | "refreshQZonePostMetric";
+  | "refreshQZonePostMetric"
+  | "syncQZoneComment"
+  | "notifyCommentReply";
 
 export type RuntimeJob = {
   id: string;
@@ -23,6 +25,8 @@ export type RuntimeQueue = {
   enqueueUnique(job: Omit<RuntimeJob, "id" | "dedupeKey">, dedupeKey: string): RuntimeJob | null;
   /** 按 dedupeKey 更新仍在队列中的任务（已出队的返回 false）。用于把既有任务升级 payload / 提前执行。 */
   updateQueued(dedupeKey: string, patch: { payload?: Record<string, unknown>; runAt?: Date }): boolean;
+  /** dedupeKey 对应的任务是否仍在排队或处理中。 */
+  hasPending(dedupeKey: string): boolean;
   rescheduleCurrent(job: RuntimeJob, runAt: Date): void;
   registerHandler(name: RuntimeJobName, handler: (job: RuntimeJob) => Promise<void>): void;
   snapshot(): {
@@ -50,7 +54,9 @@ const runtimeJobPriorities: Record<RuntimeJobName, number> = {
   notifyNewPost: 1,
   notifyPostCancelled: 1,
   notifyReviewResult: 1,
+  notifyCommentReply: 1,
   refreshQZonePostMetric: 2,
+  syncQZoneComment: 3,
 };
 
 export function compareRuntimeJobs(left: RuntimeJob, right: RuntimeJob) {
@@ -250,6 +256,10 @@ export function createRuntimeQueue(options: RuntimeQueueOptions): RuntimeQueue {
         job.runAt = patch.runAt;
       }
       return true;
+    },
+
+    hasPending(dedupeKey) {
+      return dedupeKeys.has(dedupeKey);
     },
 
     rescheduleCurrent(job, runAt) {

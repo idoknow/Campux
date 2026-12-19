@@ -93,6 +93,7 @@ const pluginEnabledFlags: Record<ShowcasePlugin["id"], (metadata: TenantMetadata
   graduation: (metadata) => metadata.enableGraduation,
   todayInHistory: (metadata) => metadata.enableTodayInHistory,
   heatBoard: (metadata) => metadata.enableHeatBoard,
+  webComments: (metadata) => metadata.enableWebComments,
   commentManagement: (metadata) => metadata.enableCommentManagement,
   lingling: (metadata) => metadata.enableLingling,
   guestSubmission: (metadata) => Boolean(metadata.enableGuestSubmission),
