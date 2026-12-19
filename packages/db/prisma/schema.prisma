@@ -152,6 +152,7 @@ model User {
   oauthIdentities OAuthIdentity[]
   feedbacks   TenantFeedback[]
   platformFeedbacks PlatformFeedback[]
+  postComments PostComment[]
 }
 
 // 广播通知：投稿页发起，有明确时效结束时间（最长 7 天）。
@@ -435,6 +436,7 @@ model Post {
   batchItem       PublishBatchItem?
   schoolRelations SchoolRelation[]
   relationExtractions SchoolRelationExtraction[]
+  comments        PostComment[]
 
   @@unique([tenantId, displayId])
   @@unique([tenantId, id])
@@ -442,6 +444,46 @@ model Post {
   @@index([tenantId, status, createdAt])
   quotaReservations TenantPublishQuotaReservation[]
   @@index([tenantId, status, reviewQueueReminderSentAt])
+}
+
+model PostComment {
+  id                    String    @id @default(uuid())
+  tenantId              String
+  /// 评论归属稿件：attempt 线程统一存 attempt.postId（anchor）；纯站内线程存稿件自身 id
+  postId                String
+  /// 评论线程；null = 纯站内（仅无成功 QZone 发布记录的稿件允许）
+  attemptId             String?
+  authorUserId          String
+  content               String
+  /// 回复同线程原生评论
+  replyToId             String?
+  /// 回复该线程内 QZone 原生评论（同步时作为该空间评论的楼中楼）
+  replyToQzoneCommentId String?
+  status                String    @default("visible")
+  deletedAt             DateTime?
+  deletedById           String?
+  /// none | pending | synced | failed | unsupported | delete_pending | delete_failed | deleted
+  qzoneSyncState        String    @default("none")
+  qzoneSyncError        String?
+  /// QZone 侧评论/楼中楼 tid（必须与 msgdetail 快照同一 id 空间）
+  qzoneCommentId        String?
+  /// 本次同步真实 @ 是否生效（false = 回退为 {作者}({QQ号}) 署名）
+  syncedViaAt           Boolean?
+  syncAttempts          Int       @default(0)
+  /// 已私聊通知过的空间回复 id 列表（JSON 字符串数组），重启不丢、避免回复删除后计数错位
+  notifiedReplyIds      Json?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  post    Post         @relation(fields: [postId], references: [id], onDelete: Cascade)
+  author  User         @relation(fields: [authorUserId], references: [id])
+  replyTo PostComment? @relation("PostCommentReply", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies PostComment[] @relation("PostCommentReply")
+
+  @@index([tenantId, attemptId, createdAt])
+  @@index([postId, attemptId, createdAt])
+  @@index([attemptId, qzoneCommentId])
+  @@index([qzoneSyncState])
 }
 
 model PostTag {

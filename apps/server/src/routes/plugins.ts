@@ -289,6 +289,7 @@ export function registerPluginRoutes(app: FastifyInstance, pluginRegistry: Plugi
       ["graduation", before.graduation, saved.graduation],
       ["todayInHistory", before.todayInHistory, saved.todayInHistory],
       ["heatBoard", before.heatBoard, saved.heatBoard],
+      ["webComments", before.webComments, saved.webComments],
       ["commentManagement", before.commentManagement, saved.commentManagement],
       ["guestSubmission", before.guestSubmission, saved.guestSubmission],
     ];

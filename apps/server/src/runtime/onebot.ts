@@ -1582,6 +1582,39 @@ export class OneBotRuntime {
     return false;
   }
 
+  /**
+   * Sends a private message via a specific tenant bot account when it is online,
+   * otherwise falls back to any online bot of the same tenant. Used by comment
+   * reply notifications so the wall bot that owns the post thread is preferred.
+   */
+  async sendPrivateMessageViaTenantBotAccount(
+    tenantId: string,
+    botAccountId: string,
+    userQqUin: string | bigint,
+    message: string,
+  ): Promise<boolean> {
+    const bot = await prisma.botAccount.findFirst({
+      where: {
+        id: botAccountId,
+        tenantId,
+        enabled: true,
+      },
+    });
+    if (bot) {
+      const botQqUin = bot.qqUin.toString();
+      const status = this.getBotConnectionStatus(botQqUin);
+      if (status.online) {
+        try {
+          await this.sendPrivateMessage(botQqUin, userQqUin, message);
+          return true;
+        } catch (error) {
+          this.logger.warn({ error, botQqUin, tenantId }, "failed to send private message via preferred tenant bot");
+        }
+      }
+    }
+    return this.sendPrivateMessageViaTenantBots(tenantId, userQqUin, message);
+  }
+
   async sendGroupMessage(botQqUin: string, groupId: string | bigint, message: unknown) {
     const data = await this.callAction(botQqUin, "send_group_msg", {
       group_id: Number(groupId),

@@ -78,6 +78,18 @@ CREATE TABLE "OAuthIdentity" (
 );
 
 -- CreateTable
+CREATE TABLE "EmailVerificationCode" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "email" TEXT NOT NULL,
+    "codeHash" TEXT NOT NULL,
+    "purpose" TEXT NOT NULL,
+    "attempts" INTEGER NOT NULL DEFAULT 0,
+    "expiresAt" DATETIME NOT NULL,
+    "consumedAt" DATETIME,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- CreateTable
 CREATE TABLE "UserMerge" (
     "id" TEXT NOT NULL PRIMARY KEY,
     "tenantId" TEXT NOT NULL,
@@ -92,19 +104,8 @@ CREATE TABLE "UserMerge" (
 );
 
 -- CreateTable
-CREATE TABLE "EmailVerificationCode" (
-    "id" TEXT NOT NULL PRIMARY KEY,
-    "email" TEXT NOT NULL,
-    "codeHash" TEXT NOT NULL,
-    "purpose" TEXT NOT NULL,
-    "attempts" INTEGER NOT NULL DEFAULT 0,
-    "expiresAt" DATETIME NOT NULL,
-    "consumedAt" DATETIME,
-    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
--- CreateTable
-CREATE TABLE "SystemSetting" (    "key" TEXT NOT NULL PRIMARY KEY,
+CREATE TABLE "SystemSetting" (
+    "key" TEXT NOT NULL PRIMARY KEY,
     "value" JSONB NOT NULL,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" DATETIME NOT NULL
@@ -251,6 +252,32 @@ CREATE TABLE "Post" (
     "updatedAt" DATETIME NOT NULL,
     CONSTRAINT "Post_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
     CONSTRAINT "Post_authorId_fkey" FOREIGN KEY ("authorId") REFERENCES "User" ("id") ON DELETE RESTRICT ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "PostComment" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "postId" TEXT NOT NULL,
+    "attemptId" TEXT,
+    "authorUserId" TEXT NOT NULL,
+    "content" TEXT NOT NULL,
+    "replyToId" TEXT,
+    "replyToQzoneCommentId" TEXT,
+    "status" TEXT NOT NULL DEFAULT 'visible',
+    "deletedAt" DATETIME,
+    "deletedById" TEXT,
+    "qzoneSyncState" TEXT NOT NULL DEFAULT 'none',
+    "qzoneSyncError" TEXT,
+    "qzoneCommentId" TEXT,
+    "syncedViaAt" BOOLEAN,
+    "syncAttempts" INTEGER NOT NULL DEFAULT 0,
+    "notifiedReplyIds" JSONB,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "PostComment_postId_fkey" FOREIGN KEY ("postId") REFERENCES "Post" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "PostComment_authorUserId_fkey" FOREIGN KEY ("authorUserId") REFERENCES "User" ("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+    CONSTRAINT "PostComment_replyToId_fkey" FOREIGN KEY ("replyToId") REFERENCES "PostComment" ("id") ON DELETE SET NULL ON UPDATE CASCADE
 );
 
 -- CreateTable
@@ -408,6 +435,20 @@ CREATE TABLE "PublishTarget" (
     "qzoneRefreshMode" TEXT NOT NULL DEFAULT 'protocol',
     CONSTRAINT "PublishTarget_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
     CONSTRAINT "PublishTarget_botAccountId_fkey" FOREIGN KEY ("botAccountId") REFERENCES "BotAccount" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- CreateTable
+CREATE TABLE "TenantPublishQuotaReservation" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "postId" TEXT NOT NULL,
+    "periodType" TEXT NOT NULL,
+    "periodStart" DATETIME NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'reserved',
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "TenantPublishQuotaReservation_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "TenantPublishQuotaReservation_tenantId_postId_fkey" FOREIGN KEY ("tenantId", "postId") REFERENCES "Post" ("tenantId", "id") ON DELETE CASCADE ON UPDATE CASCADE
 );
 
 -- CreateTable
@@ -591,7 +632,6 @@ CREATE TABLE "SchoolEntity" (
 );
 
 -- CreateTable
-CREATE UNIQUE INDEX "SchoolEntity_tenantId_id_key" ON "SchoolEntity"("tenantId", "id");
 CREATE TABLE "SchoolEntityAlias" (
     "id" TEXT NOT NULL PRIMARY KEY,
     "tenantId" TEXT NOT NULL,
@@ -617,12 +657,27 @@ CREATE TABLE "SchoolRelation" (
 );
 
 -- CreateTable
-CREATE TABLE "SchoolRelationExtractionCursor" ("tenantId" TEXT NOT NULL PRIMARY KEY, "postId" TEXT, "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "SchoolRelationExtractionCursor_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant"("id") ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE TABLE "SchoolRelationExtractionCursor" (
+    "tenantId" TEXT NOT NULL PRIMARY KEY,
+    "postId" TEXT,
+    "updatedAt" DATETIME NOT NULL,
+    CONSTRAINT "SchoolRelationExtractionCursor_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
 
-CREATE TABLE "SchoolRelationExtraction" ("id" TEXT NOT NULL PRIMARY KEY, "tenantId" TEXT NOT NULL, "postId" TEXT NOT NULL, "contentHash" TEXT NOT NULL, "status" TEXT NOT NULL, "attempts" INTEGER NOT NULL DEFAULT 0, "attemptedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "SchoolRelationExtraction_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant"("id") ON DELETE CASCADE ON UPDATE CASCADE, CONSTRAINT "SchoolRelationExtraction_postId_tenantId_fkey" FOREIGN KEY ("postId", "tenantId") REFERENCES "Post"("id", "tenantId") ON DELETE CASCADE ON UPDATE CASCADE);
-CREATE UNIQUE INDEX "SchoolRelationExtraction_tenantId_postId_contentHash_key" ON "SchoolRelationExtraction"("tenantId", "postId", "contentHash");
-CREATE INDEX "SchoolRelationExtraction_tenantId_status_attemptedAt_idx" ON "SchoolRelationExtraction"("tenantId", "status", "attemptedAt");
+-- CreateTable
+CREATE TABLE "SchoolRelationExtraction" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "tenantId" TEXT NOT NULL,
+    "postId" TEXT NOT NULL,
+    "contentHash" TEXT NOT NULL,
+    "status" TEXT NOT NULL,
+    "attempts" INTEGER NOT NULL DEFAULT 0,
+    "attemptedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "SchoolRelationExtraction_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "SchoolRelationExtraction_postId_tenantId_fkey" FOREIGN KEY ("postId", "tenantId") REFERENCES "Post" ("id", "tenantId") ON DELETE CASCADE ON UPDATE CASCADE
+);
 
+-- CreateTable
 CREATE TABLE "SchoolModelSnapshot" (
     "id" TEXT NOT NULL PRIMARY KEY,
     "tenantId" TEXT NOT NULL,
@@ -690,26 +745,6 @@ CREATE TABLE "AiFeedback" (
     CONSTRAINT "AiFeedback_analysisId_tenantId_fkey" FOREIGN KEY ("analysisId", "tenantId") REFERENCES "PostAiAnalysis" ("id", "tenantId") ON DELETE CASCADE ON UPDATE CASCADE,
     CONSTRAINT "AiFeedback_reviewerId_fkey" FOREIGN KEY ("reviewerId") REFERENCES "User" ("id") ON DELETE SET NULL ON UPDATE CASCADE
 );
-
--- CreateTable
-CREATE TABLE "TenantPublishQuotaReservation" (
-    "id" TEXT NOT NULL PRIMARY KEY,
-    "tenantId" TEXT NOT NULL,
-    "postId" TEXT NOT NULL,
-    "periodType" TEXT NOT NULL,
-    "periodStart" DATETIME NOT NULL,
-    "status" TEXT NOT NULL DEFAULT 'reserved',
-    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    "updatedAt" DATETIME NOT NULL,
-    CONSTRAINT "TenantPublishQuotaReservation_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "Tenant" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
-    CONSTRAINT "TenantPublishQuotaReservation_tenantId_postId_fkey" FOREIGN KEY ("tenantId", "postId") REFERENCES "Post" ("tenantId", "id") ON DELETE CASCADE ON UPDATE CASCADE,
-    CONSTRAINT "TenantPublishQuotaReservation_periodType_check" CHECK ("periodType" IN ('hourly', 'daily')),
-    CONSTRAINT "TenantPublishQuotaReservation_status_check" CHECK ("status" IN ('reserved', 'consumed', 'released'))
-);
-
--- CreateIndex
-CREATE UNIQUE INDEX IF NOT EXISTS "TenantPublishQuotaReservation_tenantId_postId_periodType_periodStart_key" ON "TenantPublishQuotaReservation"("tenantId", "postId", "periodType", "periodStart");
-CREATE INDEX "TenantPublishQuotaReservation_tenantId_periodType_periodStart_status_idx" ON "TenantPublishQuotaReservation"("tenantId", "periodType", "periodStart", "status");
 
 -- CreateTable
 CREATE TABLE "TenantFeedback" (
@@ -783,6 +818,12 @@ CREATE INDEX "OAuthIdentity_userId_idx" ON "OAuthIdentity"("userId");
 CREATE UNIQUE INDEX "OAuthIdentity_provider_providerUserId_key" ON "OAuthIdentity"("provider", "providerUserId");
 
 -- CreateIndex
+CREATE INDEX "EmailVerificationCode_email_purpose_createdAt_idx" ON "EmailVerificationCode"("email", "purpose", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "EmailVerificationCode_expiresAt_idx" ON "EmailVerificationCode"("expiresAt");
+
+-- CreateIndex
 CREATE INDEX "UserMerge_tenantId_createdAt_idx" ON "UserMerge"("tenantId", "createdAt");
 
 -- CreateIndex
@@ -790,12 +831,6 @@ CREATE INDEX "UserMerge_oldUserId_idx" ON "UserMerge"("oldUserId");
 
 -- CreateIndex
 CREATE INDEX "UserMerge_newUserId_idx" ON "UserMerge"("newUserId");
-
--- CreateIndex
-CREATE INDEX "EmailVerificationCode_email_purpose_createdAt_idx" ON "EmailVerificationCode"("email", "purpose", "createdAt");
-
--- CreateIndex
-CREATE INDEX "EmailVerificationCode_expiresAt_idx" ON "EmailVerificationCode"("expiresAt");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "AccountSession_tokenHash_key" ON "AccountSession"("tokenHash");
@@ -879,6 +914,18 @@ CREATE UNIQUE INDEX "Post_tenantId_id_key" ON "Post"("tenantId", "id");
 CREATE UNIQUE INDEX "Post_tenantId_legacyDisplayId_key" ON "Post"("tenantId", "legacyDisplayId");
 
 -- CreateIndex
+CREATE INDEX "PostComment_tenantId_attemptId_createdAt_idx" ON "PostComment"("tenantId", "attemptId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "PostComment_postId_attemptId_createdAt_idx" ON "PostComment"("postId", "attemptId", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "PostComment_attemptId_qzoneCommentId_idx" ON "PostComment"("attemptId", "qzoneCommentId");
+
+-- CreateIndex
+CREATE INDEX "PostComment_qzoneSyncState_idx" ON "PostComment"("qzoneSyncState");
+
+-- CreateIndex
 CREATE INDEX "PostTag_tenantId_status_updatedAt_idx" ON "PostTag"("tenantId", "status", "updatedAt");
 
 -- CreateIndex
@@ -937,6 +984,12 @@ CREATE UNIQUE INDEX "BotFriendSnapshot_botAccountId_date_key" ON "BotFriendSnaps
 
 -- CreateIndex
 CREATE INDEX "PublishTarget_tenantId_enabled_idx" ON "PublishTarget"("tenantId", "enabled");
+
+-- CreateIndex
+CREATE INDEX "TenantPublishQuotaReservation_tenantId_periodType_periodStart_status_idx" ON "TenantPublishQuotaReservation"("tenantId", "periodType", "periodStart", "status");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "TenantPublishQuotaReservation_tenantId_postId_periodType_periodStart_key" ON "TenantPublishQuotaReservation"("tenantId", "postId", "periodType", "periodStart");
 
 -- CreateIndex
 CREATE INDEX "PublishAttempt_tenantId_status_nextRunAt_idx" ON "PublishAttempt"("tenantId", "status", "nextRunAt");
@@ -1018,11 +1071,18 @@ CREATE UNIQUE INDEX "TenantAiSettings_tenantId_key" ON "TenantAiSettings"("tenan
 
 -- CreateIndex
 CREATE INDEX "SchoolEntity_tenantId_type_sensitivity_idx" ON "SchoolEntity"("tenantId", "type", "sensitivity");
-CREATE UNIQUE INDEX "SchoolEntityAlias_tenantId_entityId_normalized_key" ON "SchoolEntityAlias"("tenantId", "entityId", "normalized");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "SchoolEntity_tenantId_type_name_key" ON "SchoolEntity"("tenantId", "type", "name");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "SchoolEntity_tenantId_id_key" ON "SchoolEntity"("tenantId", "id");
+
+-- CreateIndex
 CREATE INDEX "SchoolEntityAlias_tenantId_normalized_idx" ON "SchoolEntityAlias"("tenantId", "normalized");
 
 -- CreateIndex
-CREATE UNIQUE INDEX "SchoolRelation_tenantId_subject_predicate_object_sourcePostId_key" ON "SchoolRelation"("tenantId", "subject", "predicate", "object", "sourcePostId");
+CREATE UNIQUE INDEX "SchoolEntityAlias_tenantId_entityId_normalized_key" ON "SchoolEntityAlias"("tenantId", "entityId", "normalized");
 
 -- CreateIndex
 CREATE INDEX "SchoolRelation_tenantId_approved_createdAt_idx" ON "SchoolRelation"("tenantId", "approved", "createdAt");
@@ -1031,7 +1091,13 @@ CREATE INDEX "SchoolRelation_tenantId_approved_createdAt_idx" ON "SchoolRelation
 CREATE INDEX "SchoolRelation_tenantId_sourcePostId_idx" ON "SchoolRelation"("tenantId", "sourcePostId");
 
 -- CreateIndex
-CREATE UNIQUE INDEX "SchoolEntity_tenantId_type_name_key" ON "SchoolEntity"("tenantId", "type", "name");
+CREATE UNIQUE INDEX "SchoolRelation_tenantId_subject_predicate_object_sourcePostId_key" ON "SchoolRelation"("tenantId", "subject", "predicate", "object", "sourcePostId");
+
+-- CreateIndex
+CREATE INDEX "SchoolRelationExtraction_tenantId_status_attemptedAt_idx" ON "SchoolRelationExtraction"("tenantId", "status", "attemptedAt");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "SchoolRelationExtraction_tenantId_postId_contentHash_key" ON "SchoolRelationExtraction"("tenantId", "postId", "contentHash");
 
 -- CreateIndex
 CREATE INDEX "SchoolModelSnapshot_tenantId_status_createdAt_idx" ON "SchoolModelSnapshot"("tenantId", "status", "createdAt");

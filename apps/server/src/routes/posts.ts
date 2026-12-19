@@ -1622,6 +1622,12 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
             orderBy: { createdAt: "asc" },
           },
           qzonePostMetrics: metricInclude,
+          publishAttempts: {
+            select: {
+              qzoneTid: true,
+              externalId: true,
+            },
+          },
         },
         orderBy: { updatedAt: "desc" },
       }),
@@ -1690,6 +1696,7 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
       metrics: post.qzonePostMetrics,
       manualPublishUrl: post.manualPublishUrl ?? null,
       manualPublishedAt: post.manualPublishedAt,
+      hasPublishRecord: post.publishAttempts.some((attempt) => Boolean(attempt.qzoneTid || attempt.externalId)),
     }));
 
     const batchInputs: BatchFeedInput[] = batches.map((batch) => {
@@ -1786,7 +1793,29 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
         enqueued += 1;
       }
     }
-    return { enqueued, total: attempts.length };
+    return { enqueued, total: attempts.length, attemptIds: attempts.map((attempt) => attempt.id) };
+  });
+
+  // 轮询刷新任务是否还在队列 / 处理中：避免用 metric.checkedAt 判断完成
+  // （原子 claim 会先改写 checkedAt，此时 QZone 请求尚未返回，评论还是旧快照）。
+  app.get("/api/posts/qzone-metrics/refresh-status", async (request, reply) => {
+    const context = await requireReadyTenant(request, reply, "admin");
+    const query = z.object({ attemptIds: z.string().min(1).max(2000) }).parse(request.query ?? {});
+    const attemptIds = Array.from(new Set(
+      query.attemptIds.split(",").map((value) => value.trim()).filter(Boolean),
+    )).slice(0, 50);
+    if (attemptIds.length === 0) {
+      return { pendingAttemptIds: [] };
+    }
+    const attempts = await prisma.publishAttempt.findMany({
+      where: { id: { in: attemptIds }, tenantId: context.selectedTenant.id },
+      select: { id: true },
+    });
+    return {
+      pendingAttemptIds: attempts
+        .map((attempt) => attempt.id)
+        .filter((attemptId) => queue.hasPending(`refreshQZonePostMetric:${attemptId}`)),
+    };
   });
 
   app.get("/api/posts/:id/render-preview", async (request, reply) => {

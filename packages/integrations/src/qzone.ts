@@ -137,6 +137,58 @@ export type QZoneCommentDeleteResult = {
   verbose: QZoneCommentDeleteVerbose;
 };
 
+export type QZoneCommentPublishInput = {
+  targetName: string;
+  /** 说说 tid */
+  externalId: string;
+  content: string;
+  cookies?: Record<string, string> | null;
+  timeoutMs?: number;
+  /** 真实 @ 目标 QQ 号（uin）；不传则纯文本 */
+  atUin?: string;
+  /** 回复某条评论（楼中楼）时的父评论 tid；顶层发表不传 */
+  replyToCommentId?: string;
+  /** 被回复评论的作者 QQ 号（addreply_ugc 必填，填错会返回 -10049） */
+  replyToCommentUin?: string;
+};
+
+export type QZoneCommentPublishVerbose = {
+  mode: "real-qzone-comment-publish";
+  targetName: string;
+  externalId: string;
+  replyToCommentId: string | null;
+  cookieStatus: "available" | "missing";
+  cookieNames: string[];
+  uin: string | null;
+  viaAt: boolean;
+  publishedAt: string | null;
+  http: QZoneHttpLog[];
+  note?: string;
+};
+
+export type QZoneCommentPublishResult = {
+  externalId: string;
+  /** 接口返回则带回；否则由上层通过 msgdetail 解析 */
+  commentId: string | null;
+  publishedAt: string;
+  viaAt: boolean;
+  verbose: QZoneCommentPublishVerbose;
+};
+
+export type QZoneCommentPublishErrorKind = "at_rejected" | "rejected" | "auth" | "network" | "unknown";
+
+export class QZoneCommentPublishError extends Error {
+  kind: QZoneCommentPublishErrorKind;
+  verbose: QZoneCommentPublishVerbose;
+
+  constructor(message: string, kind: QZoneCommentPublishErrorKind, verbose: QZoneCommentPublishVerbose) {
+    super(message);
+    this.name = "QZoneCommentPublishError";
+    this.kind = kind;
+    this.verbose = verbose;
+  }
+}
+
 export type QZoneEmotionMetricsInput = {
   uin: string;
   tid: string;
@@ -251,6 +303,9 @@ const emotionUpdateEndpoint = "https://user.qzone.qq.com/proxy/domain/taotao.qzo
 // 实测（2026-10）有效的删除评论端点：delcomment_ugc，域名是 taotao.qzone.qq.com；
 // topicId 必须带 QQ 前缀（hostUin_tid），裸 tid 或旧端点 emotion_cgi_delete_comment 都会被网关直接 500。
 const emotionDeleteCommentEndpoint = "https://user.qzone.qq.com/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_delcomment_ugc";
+// 发表顶层评论走 re_feeds（评论接口）；楼中楼回复走 addreply_ugc（必须带一级评论 commentId + commentUin）。
+const emotionCommentPublishEndpoint = "https://user.qzone.qq.com/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_re_feeds";
+const emotionCommentReplyEndpoint = "https://user.qzone.qq.com/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_addreply_ugc";
 const emotionMetricsEndpoint = "https://user.qzone.qq.com/proxy/domain/r.qzone.qq.com/cgi-bin/user/qz_opcnt2";
 const uploadImageEndpoint = "https://up.qzone.qq.com/cgi-bin/upload/cgi_upload_image";
 const userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -773,6 +828,239 @@ export async function deleteQZoneEmotionComment(input: QZoneCommentDeleteInput):
     log.error = caught instanceof Error ? caught.message : String(caught);
     throw new QZoneCommentDeleteError(`QZone 评论删除请求失败：${log.error}`, verbose);
   }
+}
+
+async function submitQZoneEmotionComment(input: QZoneCommentPublishInput): Promise<QZoneCommentPublishResult> {
+  const cookieNames = input.cookies ? Object.keys(input.cookies).sort() : [];
+  const rawUin = normalizeUin(input.cookies);
+  const uin = rawUin ? (rawUin.replace(/^0+/, "") || rawUin) : "";
+  const isReply = Boolean(input.replyToCommentId);
+  const atUin = input.atUin ? input.atUin.replace(/\D/g, "") : "";
+  const verbose: QZoneCommentPublishVerbose = {
+    mode: "real-qzone-comment-publish",
+    targetName: input.targetName,
+    externalId: input.externalId,
+    replyToCommentId: input.replyToCommentId ?? null,
+    cookieStatus: input.cookies && cookieNames.length > 0 ? "available" : "missing",
+    cookieNames,
+    uin: uin || null,
+    viaAt: Boolean(atUin),
+    publishedAt: null,
+    http: [],
+    note: isReply
+      ? "楼中楼回复走 emotion_cgi_addreply_ugc（commentId=一级评论 tid，commentUin=被回复评论作者 QQ）。"
+      : "顶层评论走 emotion_cgi_re_feeds（评论接口），topicId 为 hostUin_tid__1。",
+  };
+
+  if (!input.cookies || cookieNames.length === 0) {
+    throw new QZoneCommentPublishError("缺少 QZone cookies，无法发表评论", "auth", verbose);
+  }
+  const pSkey = input.cookies.p_skey || input.cookies.skey;
+  if (!pSkey) {
+    throw new QZoneCommentPublishError("QZone cookies 缺少 p_skey/skey，无法计算 g_tk", "auth", verbose);
+  }
+  if (!uin) {
+    throw new QZoneCommentPublishError("QZone cookies 缺少 uin/ptui_loginuin，无法确定操作账号", "auth", verbose);
+  }
+  if (isReply && !input.replyToCommentUin?.replace(/\D/g, "")) {
+    throw new QZoneCommentPublishError("回复评论缺少被回复者 QQ 号（commentUin）", "rejected", verbose);
+  }
+
+  const gtk = generateGtk(pSkey);
+  const cookieHeader = toCookieHeader(input.cookies);
+  const endpoint = isReply ? emotionCommentReplyEndpoint : emotionCommentPublishEndpoint;
+  const url = `${endpoint}?g_tk=${encodeURIComponent(String(gtk))}`;
+  const body = new URLSearchParams();
+  body.set("topicId", `${uin}_${input.externalId}__1`);
+  body.set("feedsType", "100");
+  body.set("inCharset", "utf-8");
+  body.set("outCharset", "utf-8");
+  body.set("plat", "qzone");
+  body.set("source", "ic");
+  body.set("hostUin", uin);
+  body.set("isSignIn", "");
+  body.set("platformid", "50");
+  body.set("uin", uin);
+  body.set("format", "fs");
+  body.set("ref", "feeds");
+  body.set("content", input.content);
+  body.set("richval", "");
+  body.set("richtype", "");
+  body.set("private", "0");
+  body.set("paramstr", "1");
+  body.set("code_version", "1");
+  body.set("qzreferrer", `https://user.qzone.qq.com/${uin}`);
+  if (atUin) {
+    body.set("atUin", atUin);
+  }
+  if (isReply && input.replyToCommentId) {
+    body.set("commentId", input.replyToCommentId);
+    body.set("commentUin", (input.replyToCommentUin ?? "").replace(/\D/g, ""));
+  }
+
+  const log: QZoneHttpLog = {
+    label: isReply ? "comment_reply" : "comment_publish",
+    request: {
+      method: "POST",
+      url,
+      headers: {
+        "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+        cookie: redactCookieHeader(cookieHeader),
+        origin: "https://user.qzone.qq.com",
+        referer: `https://user.qzone.qq.com/${uin}/main`,
+        "user-agent": userAgent,
+      },
+      body: Object.fromEntries(body.entries()),
+    },
+  };
+  verbose.http.push(log);
+
+  const startedAt = Date.now();
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        ...log.request.headers,
+        cookie: cookieHeader,
+      },
+      body,
+      signal: AbortSignal.timeout(input.timeoutMs ?? 10_000),
+    });
+    const text = await response.text();
+    const parsed = parseQZoneFrameCallbackResponse(text);
+    log.durationMs = Date.now() - startedAt;
+    log.response = {
+      status: response.status,
+      statusText: response.statusText,
+      headers: pickResponseHeaders(response.headers),
+      body: truncate(text, 8_000),
+      parsed,
+    };
+
+    if (response.status === 401 || response.status === 403) {
+      throw new QZoneCommentPublishError(`QZone 评论发表 HTTP ${response.status}`, "auth", verbose);
+    }
+    const outcome = isCommentPublishSuccess(response, parsed, text, Boolean(atUin), isReply);
+    if (!outcome.ok) {
+      throw new QZoneCommentPublishError(outcome.message, outcome.kind, verbose);
+    }
+    verbose.publishedAt = new Date().toISOString();
+    return {
+      externalId: input.externalId,
+      commentId: outcome.commentId,
+      publishedAt: verbose.publishedAt,
+      viaAt: Boolean(atUin),
+      verbose,
+    };
+  } catch (caught) {
+    if (caught instanceof QZoneCommentPublishError) {
+      throw caught;
+    }
+    log.durationMs = Date.now() - startedAt;
+    log.error = caught instanceof Error ? caught.message : String(caught);
+    const isTimeout = caught instanceof Error && /timeout|timed out|abort/i.test(caught.message);
+    throw new QZoneCommentPublishError(
+      `QZone 评论发表请求失败：${log.error}`,
+      isTimeout ? "network" : "unknown",
+      verbose,
+    );
+  }
+}
+
+/** 发表顶层评论（emotion_cgi_re_feeds）。 */
+export async function publishQZoneEmotionComment(input: QZoneCommentPublishInput): Promise<QZoneCommentPublishResult> {
+  if (input.replyToCommentId) {
+    throw new QZoneCommentPublishError("publishQZoneEmotionComment 不能传 replyToCommentId，请使用 replyQZoneEmotionComment", "rejected", {
+      mode: "real-qzone-comment-publish",
+      targetName: input.targetName,
+      externalId: input.externalId,
+      replyToCommentId: input.replyToCommentId,
+      cookieStatus: input.cookies && Object.keys(input.cookies).length > 0 ? "available" : "missing",
+      cookieNames: input.cookies ? Object.keys(input.cookies).sort() : [],
+      uin: null,
+      viaAt: false,
+      publishedAt: null,
+      http: [],
+    });
+  }
+  return submitQZoneEmotionComment(input);
+}
+
+/** 回复评论（楼中楼，emotion_cgi_addreply_ugc）。 */
+export async function replyQZoneEmotionComment(input: QZoneCommentPublishInput): Promise<QZoneCommentPublishResult> {
+  if (!input.replyToCommentId) {
+    throw new QZoneCommentPublishError("replyQZoneEmotionComment 缺少 replyToCommentId", "rejected", {
+      mode: "real-qzone-comment-publish",
+      targetName: input.targetName,
+      externalId: input.externalId,
+      replyToCommentId: null,
+      cookieStatus: input.cookies && Object.keys(input.cookies).length > 0 ? "available" : "missing",
+      cookieNames: input.cookies ? Object.keys(input.cookies).sort() : [],
+      uin: null,
+      viaAt: false,
+      publishedAt: null,
+      http: [],
+    });
+  }
+  return submitQZoneEmotionComment(input);
+}
+
+function isCommentPublishSuccess(
+  response: Response,
+  parsed: unknown,
+  rawText: string,
+  requestedAt: boolean,
+  isReply: boolean,
+): { ok: true; commentId: string | null } | { ok: false; kind: QZoneCommentPublishErrorKind; message: string } {
+  if (!response.ok) {
+    return { ok: false, kind: "rejected", message: `QZone 评论发表 HTTP ${response.status} ${response.statusText || ""}`.trim() };
+  }
+  if (parsed && typeof parsed === "object") {
+    const record = parsed as Record<string, unknown>;
+    const numericFlags = [record.code, record.ret, record.subcode].map(toNumber).filter((value): value is number => value !== null);
+    const nonZero = numericFlags.find((value) => value !== 0);
+    const message = String(record.message ?? record.msg ?? "");
+    if (nonZero !== undefined) {
+      const atRejected = requestedAt && /(?:不可|不能|无法).{0,4}@|@.{0,6}(?:失败|拒绝|无效|不合法)|非好友|提及|mention/i.test(message);
+      return {
+        ok: false,
+        kind: atRejected ? "at_rejected" : "rejected",
+        message: `QZone 评论发表被拒绝：${message || `返回码 ${nonZero}`}`,
+      };
+    }
+    // 部分响应只有 comment id 或成功标记而没有 code；reply 接口错误码 -10049 表示父评论作者不匹配。
+    const commentId = findCommentId(record);
+    if (commentId || numericFlags.includes(0)) {
+      return { ok: true, commentId };
+    }
+    if (record.code === undefined && record.ret === undefined && record.subcode === undefined && message) {
+      if (/成功|succ|ok/i.test(message)) {
+        return { ok: true, commentId: null };
+      }
+    }
+  }
+  if (/callback\(\s*0\s*\)/i.test(rawText)) {
+    return { ok: true, commentId: null };
+  }
+  if (isReply && /-10049/.test(rawText)) {
+    return { ok: false, kind: "rejected", message: "QZone 回复评论被拒绝：父评论作者 QQ 不匹配（-10049）" };
+  }
+  return {
+    ok: false,
+    kind: "unknown",
+    message: requestedAt ? "QZone 评论发表响应缺少成功标记（可能 @ 被拒）" : "QZone 评论发表响应缺少成功标记",
+  };
+}
+
+function findCommentId(record: Record<string, unknown>): string | null {
+  const direct = firstString(record.commentId, record.commentid, record.comment_id, record.tid);
+  if (direct) return direct;
+  const data = record.data;
+  if (data && typeof data === "object") {
+    const nested = data as Record<string, unknown>;
+    return firstString(nested.commentId, nested.commentid, nested.comment_id, nested.tid, nested.id);
+  }
+  return null;
 }
 
 async function uploadQZoneImage({

@@ -149,6 +149,28 @@ describe("buildPublishedFeed", () => {
     expect(items[0]!.qzoneStats?.targets).toHaveLength(2);
   });
 
+  test("single 透传 hasPublishRecord：自动发布成功无指标为 true，历史手动发布为 false", () => {
+    const singles: SingleFeedInput[] = [
+      {
+        post: makePost({ id: "auto", displayId: 65 }),
+        publishedAt: new Date("2026-06-08T05:00:00Z"),
+        metrics: [],
+        hasPublishRecord: true,
+      },
+      {
+        post: makePost({ id: "manual", displayId: 66 }),
+        publishedAt: new Date("2026-06-08T04:00:00Z"),
+        metrics: [],
+        manualPublishedAt: null,
+        manualPublishUrl: null,
+        hasPublishRecord: false,
+      },
+    ];
+    const items = buildPublishedFeed({ singles, batches: [], viewerIsReviewer: false });
+    expect(items.find((item) => item.key === "auto")?.hasPublishRecord).toBe(true);
+    expect(items.find((item) => item.key === "manual")?.hasPublishRecord).toBe(false);
+  });
+
   test("按标签过滤 single 和 batch feed", () => {
     const tag = {
       id: "tag-gaokao",

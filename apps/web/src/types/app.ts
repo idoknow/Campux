@@ -165,6 +165,10 @@ export type TenantMetadata = {
   enableCommentManagement: boolean;
   /** 评论管理插件是否允许用户删除自己稿件下的评论；插件关闭时为 false */
   allowUserDeleteOwnPostComments: boolean;
+  /** 网页评论区开关（已发布稿件卡片出现评论区） */
+  enableWebComments: boolean;
+  /** 网页评论是否单向同步到 QQ 空间（需先开启网页评论区） */
+  enableCommentQzoneSync: boolean;
   /** 字体选择插件启用的字体 value 白名单（包含 "default"） */
   availableFonts: string[];
   /** 多彩投稿插件启用的背景色预设（未配置时为空数组，投稿页不展示背景色选项） */
@@ -310,6 +314,11 @@ export type TenantPluginConfig = {
   commentManagement: {
     enabled: boolean;
     allowUserDeleteOwnPostComments: boolean;
+  };
+  /** 网页评论插件：开关 + 是否把网页评论单向同步到 QQ 空间 */
+  webComments: {
+    enabled: boolean;
+    qzoneSyncEnabled: boolean;
   };
   /** 吉祥萌宠插件：开关 */
   lingling: {
@@ -524,6 +533,8 @@ export type PublishedFeedItem = {
   manualPublishUrl?: string | null;
   /** 无 Bot 模式下管理员手动确认发布的时间（自动发布为 null） */
   manualPublishedAt?: string | null;
+  /** 是否存在可自动撤回的 QZone 发布记录；false 表示需要手动删除说说后确认 */
+  hasPublishRecord?: boolean;
 };
 
 /** 网页注册的邮箱验证策略（租户级）。allowedSuffixes 为空数组 = 不限制后缀。 */

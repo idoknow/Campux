@@ -1,4 +1,4 @@
-type PostQZoneComment = {
+export type PostQZoneComment = {
   id: string;
   uin: string;
   name: string;
@@ -283,7 +283,7 @@ export function toQZonePostStats(metrics: PostQZoneMetric[], options?: { keepDel
   };
 }
 
-function normalizeQZoneComments(value: unknown): PostQZoneComment[] {
+export function normalizeQZoneComments(value: unknown): PostQZoneComment[] {
   if (!Array.isArray(value)) {
     return [];
   }

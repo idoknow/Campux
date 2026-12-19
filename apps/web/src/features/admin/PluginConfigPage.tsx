@@ -91,7 +91,7 @@ export function CampaignsIcon({ className }: PluginIconProps) {
   );
 }
 
-type PluginId = "markdownRender" | "colorSelection" | "fontSelection" | "anonymousAvatar" | "botStylishMessages" | "campaigns" | "aggregateLogin" | "broadcast" | "feedback" | "botAlert" | "graduation" | "todayInHistory" | "heatBoard" | "commentManagement" | "lingling" | "guestSubmission";
+type PluginId = "markdownRender" | "colorSelection" | "fontSelection" | "anonymousAvatar" | "botStylishMessages" | "campaigns" | "aggregateLogin" | "broadcast" | "feedback" | "botAlert" | "graduation" | "todayInHistory" | "heatBoard" | "webComments" | "commentManagement" | "lingling" | "guestSubmission";
 type PluginPermission = "db:read" | "db:write" | "events:emit" | "events:listen" | "http:route" | "config:read" | "tenant:data" | "user:data";
 
 type PluginRisk = "low" | "medium" | "high";
@@ -163,6 +163,7 @@ const PRESET_NAME_BY_ID: PresetNameByConfigId = {
   graduation: "campux-plugin-graduation",
   todayInHistory: "campux-plugin-today-in-history",
   heatBoard: "campux-plugin-heat-board",
+  webComments: "campux-plugin-web-comments",
   commentManagement: "campux-plugin-comment-management",
   lingling: "campux-plugin-lingling",
   guestSubmission: "campux-plugin-guest-submission",
@@ -220,11 +221,21 @@ function FeedbackPanel() {
   );
 }
 
+/** 网页评论专属图标：天蓝色对话气泡 + 白色文字线，与插件天蓝色调一致 */
+function WebCommentsIcon({ className }: PluginIconProps) {
+  return (
+    <svg viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" className={className} fill="none">
+      <path d="M512 96C276.27 96 96 262.1 96 480c0 116.35 54.2 218.5 140.05 288.1l-29.72 151.9c-3.02 15.44 11.51 27.7 25.6 20.98l163.75-74.25C432.86 875.4 471.6 880 512 880c235.73 0 416-166.1 416-384S747.73 96 512 96z" fill="#0EA5E9" />
+      <path d="M308 428h408M308 564h272" stroke="#FFFFFF" strokeWidth="64" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 function CommentManagementPanel({ config, onChange, busy }: { config: TenantPluginConfig; onChange: (next: TenantPluginConfig) => void; busy: boolean }) {
   return (
     <div className="space-y-4">
       <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600">
-        开启后，「稿件 → 已发布」卡片下的评论列表会出现「删除」按钮：管理员可删除任意已发布稿件的评论，操作通过墙号在 QQ 空间执行，删除后不可恢复。
+        开启后，「稿件 → 已发布」卡片下的评论列表会出现「删除」按钮：管理员可删除任意已发布稿件的评论，操作通过墙号在 QQ 空间执行，删除后不可恢复。网页评论区的开关与 QQ 空间同步请在「网页评论」插件中配置。
       </div>
       <SwitchField
         title="允许用户删除自己稿件下的评论"
@@ -232,6 +243,23 @@ function CommentManagementPanel({ config, onChange, busy }: { config: TenantPlug
         checked={config.commentManagement.allowUserDeleteOwnPostComments}
         disabled={busy}
         onChange={(value) => onChange({ ...config, commentManagement: { ...config.commentManagement, allowUserDeleteOwnPostComments: value } })}
+      />
+    </div>
+  );
+}
+
+function WebCommentsPanel({ config, onChange, busy }: { config: TenantPluginConfig; onChange: (next: TenantPluginConfig) => void; busy: boolean }) {
+  return (
+    <div className="space-y-4">
+      <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600">
+        开启后，「稿件 → 已发布」卡片下会出现网页评论区，用户可在网页上评论与回复；网页回复会通过墙号私聊提醒对方。关闭后页面只保留现有 QZone 评论展示。
+      </div>
+      <SwitchField
+        title="同步到 QQ 空间"
+        description="打开后，网页评论、回复与删除会以墙号身份同步写入 QQ 空间（@ 失败回退显示 QQ 号）；关闭时网页评论仅保留在站内，QQ 空间评论仍会照常拉回网页展示。"
+        checked={config.webComments.qzoneSyncEnabled}
+        disabled={busy}
+        onChange={(value) => onChange({ ...config, webComments: { ...config.webComments, qzoneSyncEnabled: value } })}
       />
     </div>
   );
@@ -1259,6 +1287,36 @@ const PLUGINS: PluginDescriptor[] = [
     render: () => <FeedbackPanel />,
   },
   {
+    id: "webComments" as const,
+    icon: WebCommentsIcon,
+    name: "网页评论",
+    tagline: "Web Comments",
+    description: "已发布稿件卡片出现网页评论区，可选将网页评论单向同步到 QQ 空间",
+    detailedDescription:
+      "开启后，「稿件 → 已发布」卡片下会出现网页评论区：\n\n" +
+      "· 普通用户可在网页上评论与回复，网页回复会通过墙号私聊提醒对方。\n" +
+      "· 每个发布墙号各自独立评论区，互不混排。\n" +
+      "· 没有 QZone 发布记录的稿件显示纯站内评论区。\n\n" +
+      "同步到 QQ 空间（插件配置里的开关）：\n" +
+      "· 打开后，网页评论、回复与删除会以墙号身份同步写入 QQ 空间；@ 失败时回退显示 QQ 号。\n" +
+      "· 关闭时网页评论仅保留在站内；QQ 空间评论仍会照常拉回网页展示。\n" +
+      "· 插件关闭后页面只保留现有 QZone 评论展示与评论管理插件的删除能力。",
+    author: "haohaoxuedili",
+    hint: "开启插件即可使用网页评论区；QQ 空间同步在右侧配置中单独控制。",
+    accent: "from-sky-500 to-blue-600",
+    bgTint: "bg-sky-50 text-sky-700",
+    role: "admin" as const,
+    required: ["config:read", "db:read", "db:write", "tenant:data", "user:data"],
+    riskLevel: "medium" as const,
+    rationale:
+      "开启后用户可在网页发表评论与回复并读写评论数据；打开同步后会代表墙号在 QQ 空间发表/回复/删除评论，属于对外可见的写操作。",
+    enabled: (config: TenantPluginConfig) => config.webComments.enabled,
+    setEnabled: (config: TenantPluginConfig, value: boolean) => ({ ...config, webComments: { ...config.webComments, enabled: value } }),
+    render: (config: TenantPluginConfig, onChange: (next: TenantPluginConfig) => void, busy: boolean) => (
+      <WebCommentsPanel config={config} onChange={onChange} busy={busy} />
+    ),
+  },
+  {
     id: "commentManagement" as const,
     icon: CommentManagementIcon,
     name: "评论管理",
@@ -1555,6 +1613,10 @@ function buildInitialConfig(metadata: TenantMetadata): TenantPluginConfig {
       enabled: false,
       allowUserDeleteOwnPostComments: false,
     },
+    webComments: {
+      enabled: Boolean(metadata.enableWebComments),
+      qzoneSyncEnabled: Boolean(metadata.enableCommentQzoneSync),
+    },
     lingling: {
       enabled: false,
     },
@@ -1655,6 +1717,8 @@ function defaultConfigForPlugin(pluginId: PluginId): TenantPluginConfig[PluginId
       return { enabled: false };
     case "heatBoard":
       return { enabled: false, maxTagCount: 5 };
+    case "webComments":
+      return { enabled: false, qzoneSyncEnabled: false };
     case "commentManagement":
       return { enabled: false, allowUserDeleteOwnPostComments: false };
     case "lingling":

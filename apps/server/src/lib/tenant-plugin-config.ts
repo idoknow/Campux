@@ -189,6 +189,14 @@ export const tenantPluginConfigSchema = z.object({
       allowUserDeleteOwnPostComments: z.boolean(),
     })
     .default({ enabled: false, allowUserDeleteOwnPostComments: false }),
+  // 网页评论：开启后已发布稿件卡片出现网页评论区；
+  // qzoneSyncEnabled 控制网页评论是否单向同步到 QQ 空间（发表/回复/删除对应空间写入）。
+  webComments: z
+    .object({
+      enabled: z.boolean().default(false),
+      qzoneSyncEnabled: z.boolean().default(false),
+    })
+    .default({ enabled: false, qzoneSyncEnabled: false }),
   // 吉祥萌宠：开启后服务页展示吉祥萌宠入口与成长值统计，桌面侧边栏与移动端页头展示 Live2D 小狗。
   lingling: z
     .object({
@@ -231,6 +239,7 @@ export const defaultTenantPluginConfig: TenantPluginConfig = {
   todayInHistory: { enabled: false },
   heatBoard: { enabled: false, maxTagCount: 5 },
   commentManagement: { enabled: false, allowUserDeleteOwnPostComments: false },
+  webComments: { enabled: false, qzoneSyncEnabled: false },
   lingling: { enabled: false },
   guestSubmission: { enabled: false },
 };
@@ -262,6 +271,15 @@ export function parseTenantPluginConfig(value: unknown): TenantPluginConfig {
       ...colorSelection,
       backgroundColors: dedupeColorPresetsByValue(colorSelection.backgroundColors),
       textColors: dedupeColorPresetsByValue(colorSelection.textColors),
+    };
+  }
+  // 兼容旧版把网页评论开关放在 commentManagement 下的配置：迁移到独立的 webComments 插件段。
+  const rawWebComments = maybeLegacy.webComments;
+  const legacyCommentManagement = maybeLegacy.commentManagement as Record<string, unknown> | undefined;
+  if ((!rawWebComments || typeof rawWebComments !== "object") && legacyCommentManagement && typeof legacyCommentManagement === "object") {
+    normalized.webComments = {
+      enabled: legacyCommentManagement.webCommentsEnabled === true,
+      qzoneSyncEnabled: legacyCommentManagement.qzoneSyncEnabled === true,
     };
   }
   const anonymousAvatar = maybeLegacy.anonymousAvatar as Record<string, unknown> | undefined;
