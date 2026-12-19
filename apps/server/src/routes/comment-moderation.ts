@@ -260,10 +260,26 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
         }, dedupeKey);
         if (!queued) {
           // 队列里可能已有同一评论的待执行 publish job：升级为 delete，避免状态检查后空跑。
-          queue.updateQueued(dedupeKey, {
+          const upgraded = queue.updateQueued(dedupeKey, {
             payload: { commentId: nativeComment.id, op: "delete" },
             runAt: new Date(),
           });
+          if (!upgraded) {
+            // 原 publish job 正在处理中（仍占用去重键）：用独立键补一个删除任务，工作线程会按最新状态幂等跳过/删除。
+            const deleteKey = `${dedupeKey}:delete`;
+            const fallbackQueued = queue.enqueueUnique({
+              name: "syncQZoneComment",
+              tenantId,
+              payload: { commentId: nativeComment.id, op: "delete" },
+              runAt: new Date(),
+            }, deleteKey);
+            if (!fallbackQueued) {
+              queue.updateQueued(deleteKey, {
+                payload: { commentId: nativeComment.id, op: "delete" },
+                runAt: new Date(),
+              });
+            }
+          }
         }
       }
       return { ok: true, results: [nativeResult] };

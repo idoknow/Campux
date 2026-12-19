@@ -28,6 +28,7 @@ const state = {
   enqueueCalls: [] as Array<{ job: any; key: string }>,
   enqueueResult: true,
   updateQueuedCalls: [] as any[],
+  updateQueuedResult: true,
   sameBatch: false,
 };
 
@@ -99,7 +100,7 @@ function createQueue() {
     },
     updateQueued(key: string, patch: any) {
       state.updateQueuedCalls.push({ key, patch });
-      return true;
+      return state.updateQueuedResult;
     },
   };
 }
@@ -128,6 +129,7 @@ beforeEach(async () => {
   state.enqueueCalls = [];
   state.enqueueResult = true;
   state.updateQueuedCalls = [];
+  state.updateQueuedResult = true;
   state.sameBatch = false;
 
   app = Fastify();
@@ -299,6 +301,35 @@ describe("DELETE /api/posts/:id/comments/:commentId native branch", () => {
       syncAttempts: 0,
     });
     expect(state.enqueueCalls).toHaveLength(0);
+  });
+
+  test("schedules a fallback delete job when the running publish job still holds the dedupe key", async () => {
+    state.context.selectedMembership = { role: "reviewer" };
+    setNativeComment({
+      authorUserId: "user-2",
+      attemptId: "attempt-1",
+      qzoneSyncState: "synced",
+      qzoneCommentId: "q-1",
+      syncedViaAt: true,
+    });
+    state.attempts = [{ id: "attempt-1", publishTarget: { displayName: "一墙" } }];
+    // 原键已被正在处理的 publish job 占用：enqueue 返回 null 且无法 updateQueued。
+    state.enqueueResult = false;
+    state.updateQueuedResult = false;
+    const response = await app.inject({
+      method: "DELETE",
+      url: "/api/posts/post-1/comments/native-1",
+      payload: { attemptId: "attempt-1" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(state.enqueueCalls).toHaveLength(2);
+    expect(state.enqueueCalls[0]!.key).toBe("syncQZoneComment:native-1");
+    expect(state.enqueueCalls[1]!.key).toBe("syncQZoneComment:native-1:delete");
+    expect(state.enqueueCalls[1]!.job.payload).toEqual({ commentId: "native-1", op: "delete" });
+    expect(state.updateQueuedCalls.map((call) => call.key)).toEqual([
+      "syncQZoneComment:native-1",
+      "syncQZoneComment:native-1:delete",
+    ]);
   });
 
   test("rejects non-author submitter and disabled web comments", async () => {
