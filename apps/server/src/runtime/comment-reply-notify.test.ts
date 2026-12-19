@@ -487,6 +487,71 @@ describe("runCommentQzoneReplyNotifyTick", () => {
     expect(result.sentMessages).toBe(1);
   });
 
+  test("defers wall-bot replies that may be pending native mirror while still notifying human replies", async () => {
+    state.candidates = [candidate()];
+    state.attempts = [attemptRecord()];
+    state.syncedRows = [{
+      id: "pending-mirror",
+      attemptId: "attempt-1",
+      qzoneCommentId: null,
+      replyToId: null,
+      replyToQzoneCommentId: "q1",
+      qzoneSyncState: "pending",
+    }];
+    const c = callerStub({ preferred: true });
+    const first = await runCommentQzoneReplyNotifyTick({
+      caller: c.caller,
+      logger: loggerStub() as never,
+      fetchComments: (async () => ({
+        comments: [qzoneComment({
+          id: "q1",
+          replies: [
+            { id: "r-human", uin: "900", name: "空间路人", content: "真人回复", images: [], createdAt: "2026-12-19T10:05:00Z" },
+            { id: "r-mirror", uin: "10001", name: "墙号", content: "镜像中的网页回复", images: [], createdAt: "2026-12-19T10:06:00Z" },
+          ],
+        })],
+        verbose: {},
+      })) as never,
+    }, new Date("2026-12-19T12:00:00Z"));
+    expect(first.sentMessages).toBe(1);
+    expect(c.preferredCalls).toHaveLength(1);
+    expect(c.preferredCalls[0]!.message).toContain("真人回复");
+    expect(c.preferredCalls[0]!.message).not.toContain("镜像中的网页回复");
+    expect(state.updates).toHaveLength(1);
+    expect(state.updates[0].data.notifiedReplyIds).toEqual(["r-human"]);
+
+    // 对账完成后镜像回复已写入真实 qzoneCommentId，按 synced id 过滤而不是占用通知基线。
+    state.syncedRows = [{
+      id: "pending-mirror",
+      attemptId: "attempt-1",
+      qzoneCommentId: "r-mirror",
+      replyToId: null,
+      replyToQzoneCommentId: "q1",
+      qzoneSyncState: "synced",
+    }];
+    state.candidates = [candidate({ notifiedReplyIds: ["r-human"] })];
+    state.updates = [];
+    const secondCaller = callerStub({ preferred: true });
+    const second = await runCommentQzoneReplyNotifyTick({
+      caller: secondCaller.caller,
+      logger: loggerStub() as never,
+      fetchComments: (async () => ({
+        comments: [qzoneComment({
+          id: "q1",
+          replies: [
+            { id: "r-human", uin: "900", name: "空间路人", content: "真人回复", images: [], createdAt: "2026-12-19T10:05:00Z" },
+            { id: "r-mirror", uin: "10001", name: "墙号", content: "镜像中的网页回复", images: [], createdAt: "2026-12-19T10:06:00Z" },
+            { id: "r-later", uin: "901", name: "另一个路人", content: "后来的回复", images: [], createdAt: "2026-12-19T10:07:00Z" },
+          ],
+        })],
+        verbose: {},
+      })) as never,
+    }, new Date("2026-12-19T12:10:00Z"));
+    expect(second.sentMessages).toBe(1);
+    expect(secondCaller.preferredCalls[0]!.message).toContain("后来的回复");
+    expect(secondCaller.preferredCalls[0]!.message).not.toContain("镜像中的网页回复");
+  });
+
   test("does not send or advance baseline when there are no new replies", async () => {
     state.candidates = [candidate({ notifiedReplyIds: ["r1"] })];
     state.attempts = [attemptRecord()];

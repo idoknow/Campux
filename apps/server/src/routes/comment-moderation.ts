@@ -174,16 +174,54 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
         return { ok: true, results: [nativeResult] };
       }
 
-      const qzoneDeleteQueued = Boolean(nativeComment.qzoneCommentId);
       const nativeLease = await runWithActiveTenantLease(prisma, tenantId, async (transaction) => {
+        const fresh = await transaction.postComment.findUnique({
+          where: { id: nativeComment.id },
+          select: {
+            status: true,
+            qzoneCommentId: true,
+            qzoneSyncState: true,
+            qzoneSyncPhase: true,
+            qzoneSyncError: true,
+            syncAttempts: true,
+            replyToId: true,
+            replyToQzoneCommentId: true,
+          },
+        });
+        if (!fresh) {
+          return { outcome: "missing" as const };
+        }
+        if (fresh.status === "deleted") {
+          return { outcome: "already_deleted" as const };
+        }
+        const hasRemote = Boolean(fresh.qzoneCommentId);
+        const isNativeReply = Boolean(fresh.replyToId || fresh.replyToQzoneCommentId);
+        // 已提交对账阶段的评论可能已在空间留下评论：本地删除时保留 pending，等工作线程核对并补删。
+        const committedReconcile = fresh.qzoneSyncPhase === "reconciling"
+          || fresh.qzoneSyncPhase === "dispatching"
+          || (fresh.syncAttempts > 0 && (fresh.qzoneSyncError ?? "").startsWith("已发布但无法确认"));
+        let nextSyncState: string | null = null;
+        let nextSyncError: string | null = null;
+        if (hasRemote) {
+          if (isNativeReply) {
+            // 楼中楼 tid 只在所属根评论下唯一，不能交给顶层评论删除接口，避免误删别的顶层评论。
+            nextSyncState = "delete_failed";
+            nextSyncError = "空间楼中楼回复暂不支持从网页删除，请到 QQ 空间手动删除";
+          } else {
+            nextSyncState = "delete_pending";
+          }
+        } else if (fresh.qzoneSyncState === "pending" && !committedReconcile) {
+          nextSyncState = "none";
+        }
+        const qzoneDeleteQueued = hasRemote && !isNativeReply;
         await transaction.postComment.update({
           where: { id: nativeComment.id },
           data: {
             status: "deleted",
             deletedAt: new Date(),
             deletedById: context.user.id,
-            ...(qzoneDeleteQueued
-              ? { qzoneSyncState: "delete_pending", qzoneSyncError: null, syncAttempts: 0 }
+            ...(nextSyncState
+              ? { qzoneSyncState: nextSyncState, qzoneSyncError: nextSyncError, syncAttempts: 0 }
               : {}),
           },
         });
@@ -198,13 +236,21 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
             native: true,
             attemptId: nativeComment.attemptId,
             qzoneDeleteQueued,
+            ...(hasRemote && isNativeReply ? { nativeReplyRemoteDeleteUnsupported: true } : {}),
           },
         }, transaction);
+        return { outcome: "deleted" as const, qzoneDeleteQueued };
       });
       if (!nativeLease.active) {
         return reply.code(403).send({ message: "校园墙已暂停或归档", results: [] satisfies CommentDeleteResult[] });
       }
-      if (qzoneDeleteQueued) {
+      if (nativeLease.value.outcome === "missing") {
+        return reply.code(404).send({ message: "评论不存在", results: [] satisfies CommentDeleteResult[] });
+      }
+      if (nativeLease.value.outcome === "already_deleted") {
+        return { ok: true, results: [nativeResult] };
+      }
+      if (nativeLease.value.qzoneDeleteQueued) {
         const dedupeKey = `syncQZoneComment:${nativeComment.id}`;
         const queued = queue.enqueueUnique({
           name: "syncQZoneComment",

@@ -224,12 +224,14 @@ export function CommentsPanel({
   const [deletingKey, setDeletingKey] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const requestSeqRef = useRef(0);
+  const scopeSeqRef = useRef(0);
   const lastSnapshotAtRef = useRef<string | null | undefined>(undefined);
 
   const includeDeleted = Boolean(canModerate);
   const url = buildCommentsUrl(postId, attemptId, includeDeleted);
 
   useEffect(() => {
+    scopeSeqRef.current += 1;
     const requestSeq = ++requestSeqRef.current;
     setLoading(true);
     setError("");
@@ -327,6 +329,7 @@ export function CommentsPanel({
     }
     setSubmitting(true);
     setActionError("");
+    const submitScopeSeq = scopeSeqRef.current;
     try {
       const payload: Record<string, unknown> = { content: trimmed };
       if (attemptId) {
@@ -346,14 +349,18 @@ export function CommentsPanel({
           body: JSON.stringify(payload),
         },
       );
-      // 提交成功后让仍在途的旧快照 GET 失效，避免它晚到后覆盖刚插入的新评论。
-      requestSeqRef.current += 1;
-      setItems((previous) => insertNewComment(previous, data.comment, replyTarget));
-      if (data.thread) {
-        setThread(data.thread);
+      // 仅在 URL 作用域未变化时更新本地列表：作用域变化后新 GET 已在加载，
+      // 此时若递增 requestSeq 会让它无法结束 loading 态，也会把旧作用域的评论插入新列表。
+      if (scopeSeqRef.current === submitScopeSeq) {
+        // 提交成功后让仍在途的旧快照 GET 失效，避免它晚到后覆盖刚插入的新评论。
+        requestSeqRef.current += 1;
+        setItems((previous) => insertNewComment(previous, data.comment, replyTarget));
+        if (data.thread) {
+          setThread(data.thread);
+        }
+        setContent("");
+        setReplyTarget(null);
       }
-      setContent("");
-      setReplyTarget(null);
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 429) {
         setActionError("评论太频繁，请稍后再试");

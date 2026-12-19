@@ -47,6 +47,12 @@ const prismaMock: any = {
       }
       return null;
     },
+    findUnique: async (args: any) => {
+      if (state.nativeComment && args.where.id === state.nativeComment.id) {
+        return state.nativeComment;
+      }
+      return null;
+    },
     findMany: async () => [],
     update: updateMock,
     updateMany: async () => ({ count: 0 }),
@@ -238,6 +244,61 @@ describe("DELETE /api/posts/:id/comments/:commentId native branch", () => {
     expect(state.updateQueuedCalls).toHaveLength(1);
     expect(state.updateQueuedCalls[0].key).toBe("syncQZoneComment:native-1");
     expect(state.updateQueuedCalls[0].patch.payload).toEqual({ commentId: "native-1", op: "delete" });
+  });
+
+  test("does not dispatch synced native reply ids to the top-level QZone delete API", async () => {
+    state.context.selectedMembership = { role: "reviewer" };
+    setNativeComment({
+      authorUserId: "user-2",
+      attemptId: "attempt-1",
+      qzoneSyncState: "synced",
+      qzoneCommentId: "reply-tid",
+      replyToId: "native-root",
+      syncedViaAt: true,
+    });
+    state.attempts = [{ id: "attempt-1", publishTarget: { displayName: "一墙" } }];
+    const response = await app.inject({
+      method: "DELETE",
+      url: "/api/posts/post-1/comments/native-1",
+      payload: { attemptId: "attempt-1" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(state.commentUpdates[0]).toMatchObject({
+      status: "deleted",
+      qzoneSyncState: "delete_failed",
+      syncAttempts: 0,
+    });
+    expect(state.commentUpdates[0].qzoneSyncError).toContain("楼中楼");
+    expect(state.enqueueCalls).toHaveLength(0);
+    expect(state.updateQueuedCalls).toHaveLength(0);
+    expect(state.audits.some((audit) =>
+      audit.action === "comment.delete"
+      && audit.detail?.qzoneDeleteQueued === false
+      && audit.detail?.nativeReplyRemoteDeleteUnsupported === true,
+    )).toBe(true);
+  });
+
+  test("cancels unsent pending sync when deleting a native comment locally", async () => {
+    setNativeComment({
+      authorUserId: "user-1",
+      attemptId: "attempt-1",
+      qzoneSyncState: "pending",
+      qzoneCommentId: null,
+      qzoneSyncPhase: null,
+    });
+    const response = await app.inject({
+      method: "DELETE",
+      url: "/api/posts/post-1/comments/native-1",
+      payload: { attemptId: "attempt-1" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(state.commentUpdates[0]).toMatchObject({
+      status: "deleted",
+      qzoneSyncState: "none",
+      qzoneSyncError: null,
+      syncAttempts: 0,
+    });
+    expect(state.enqueueCalls).toHaveLength(0);
   });
 
   test("rejects non-author submitter and disabled web comments", async () => {

@@ -1604,13 +1604,19 @@ export class OneBotRuntime {
     userQqUin: string | bigint,
     message: string,
   ): Promise<"delivered" | "unknown" | "failed"> {
-    const bot = await prisma.botAccount.findFirst({
-      where: {
-        id: botAccountId,
-        tenantId,
-        enabled: true,
-      },
-    });
+    let bot;
+    try {
+      bot = await prisma.botAccount.findFirst({
+        where: {
+          id: botAccountId,
+          tenantId,
+          enabled: true,
+        },
+      });
+    } catch (error) {
+      this.logger.warn({ error, botAccountId, tenantId }, "failed to look up preferred tenant bot for private message");
+      return "failed";
+    }
     if (!bot) {
       return "failed";
     }

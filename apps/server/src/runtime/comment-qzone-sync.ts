@@ -27,13 +27,34 @@ const maxSyncAttempts = 3;
 const restoreScanIntervalMs = 2 * 60 * 1000;
 const stalePendingMs = 5 * 60 * 1000;
 const msgdetailResolveNote = "已发布但无法确认空间评论 id";
+const nativeReplyDeleteUnsupportedNote = "空间楼中楼回复暂不支持从网页删除，请到 QQ 空间手动删除";
 
 type SyncOp = "publish" | "delete";
 
 type BotSyncDispatchState = {
   lastStartedAt: number | null;
-  nextReservationAt: number;
 };
+
+function recordQZoneCall(dispatchState: BotSyncDispatchState, at = Date.now()) {
+  dispatchState.lastStartedAt = at;
+}
+
+function hasCommittedReconciliation(comment: {
+  qzoneSyncPhase: string | null;
+  syncAttempts: number;
+  qzoneSyncError: string | null;
+}) {
+  return comment.qzoneSyncPhase === "reconciling"
+    || comment.qzoneSyncPhase === "dispatching"
+    || (comment.syncAttempts > 0 && (comment.qzoneSyncError ?? "").startsWith(msgdetailResolveNote));
+}
+
+function isAmbiguousQZonePublishFailure(error: unknown) {
+  if (error instanceof QZoneCommentPublishError) {
+    return error.kind === "network" || error.kind === "unknown";
+  }
+  return true;
+}
 
 export type QZoneSyncPlanInput = {
   content: string;
@@ -201,15 +222,12 @@ function pickLatestById<T extends { id: string; createdAt: string | null }>(item
 
 /**
  * 纯函数：解析回复目标所在的顶层评论容器。
- * - parentId 命中顶层评论 id 时直接返回该容器；
- * - parentId 是楼中楼 tid 时返回包含该 tid 的顶层评论容器；
- * - 找不到容器时返回空数组（不能退回全量搜索，否则可能匹配到其它根下的同名回复）。
+ * 调用方传入的始终是 QZone 顶层评论 id；楼中楼 tid 只在所属根下唯一，
+ * 不能用来反查其它顶层容器，因此只做精确的顶层 id 匹配。
  */
 function resolvePublishedReplyContainers(snapshot: QZoneComment[], parentId: string | null | undefined): QZoneComment[] {
   if (!parentId) return [];
-  const direct = snapshot.filter((comment) => comment.id === parentId);
-  if (direct.length > 0) return direct;
-  return snapshot.filter((comment) => (comment.replies ?? []).some((reply) => reply.id === parentId));
+  return snapshot.filter((comment) => comment.id === parentId);
 }
 
 /** 收集快照中与给定文案/墙号/容器匹配的全部评论 id（发布前用，避免把旧评论误认成新评论）。 */
@@ -455,9 +473,11 @@ async function executePublishCall(params: {
   targetName: string;
   externalId: string;
   cookies: Record<string, string>;
+  beforeCall?: () => void;
 }) {
-  const { plan, targetName, externalId, cookies } = params;
+  const { plan, targetName, externalId, cookies, beforeCall } = params;
   const call = (content: string, atUin: string | null): Promise<QZoneCommentPublishResult> => {
+    beforeCall?.();
     const base = {
       targetName,
       externalId,
@@ -612,7 +632,10 @@ async function handleCommentQZoneSync(
   }
 
   if (op === "publish") {
-    if (comment.qzoneSyncState !== "pending" || comment.status !== "visible") {
+    // 已提交发布对账阶段的评论即使已被本地删除，也要继续只读核对以清理远端副本；
+    // 全新的 POST 仍要求评论可见。
+    const committedReconcile = hasCommittedReconciliation(comment);
+    if (comment.qzoneSyncState !== "pending" || (comment.status !== "visible" && !committedReconcile)) {
       logger.debug({ commentId, state: comment.qzoneSyncState, status: comment.status }, "comment qzone sync publish skipped by state");
       return;
     }
@@ -685,10 +708,15 @@ async function handleCommentQZoneSync(
   if (op === "publish") {
     const pluginConfig = await readTenantPluginConfig(prisma, comment.tenantId);
     if (!pluginConfig.webComments.enabled || !pluginConfig.webComments.qzoneSyncEnabled) {
-      // 开关已关闭：排队中的评论不补发，直接回落为纯站内状态。
-      await persistTerminalState({ comment, op, state: "none" });
-      logger.info({ commentId }, "comment qzone sync cancelled: plugin switch disabled");
-      return;
+      if (comment.status !== "visible" && hasCommittedReconciliation(comment)) {
+        // 已删除但仍有待核对的空间副本：继续完成只读对账与清理，不因开关关闭而遗留远端评论。
+        logger.info({ commentId }, "comment qzone sync reconcile continues for deleted comment after plugin switch disabled");
+      } else {
+        // 开关已关闭：排队中的评论不补发，直接回落为纯站内状态。
+        await persistTerminalState({ comment, op, state: "none" });
+        logger.info({ commentId }, "comment qzone sync cancelled: plugin switch disabled");
+        return;
+      }
     }
   }
 
@@ -713,12 +741,9 @@ async function handleCommentQZoneSync(
   }
   const cookies = toCookieRecord(session.cookies);
 
-  // per-bot 间隔（5s）：同 bot 两次 QZone 操作之间留出风控间隔。
+  // per-bot 间隔（5s）：同 bot 两次实际 QZone 调用之间留出风控间隔。
   const now = Date.now();
-  const dispatchState = dispatchStateByBot.get(botAccountId) ?? {
-    lastStartedAt: null,
-    nextReservationAt: now,
-  };
+  const dispatchState = dispatchStateByBot.get(botAccountId) ?? { lastStartedAt: null };
   dispatchStateByBot.set(botAccountId, dispatchState);
   const payloadReservation = job.payload[dispatchReservationPayloadKey];
   const reservedAt = typeof payloadReservation === "number" && Number.isFinite(payloadReservation)
@@ -727,25 +752,14 @@ async function handleCommentQZoneSync(
   const earliestFromLastCall = dispatchState.lastStartedAt === null
     ? now
     : dispatchState.lastStartedAt + perBotSpacingMs;
-  let nextCallAt: number | null = null;
-  if (reservedAt === null) {
-    nextCallAt = Math.max(now, earliestFromLastCall, dispatchState.nextReservationAt);
-    dispatchState.nextReservationAt = nextCallAt + perBotSpacingMs;
-  } else if (reservedAt > now) {
-    nextCallAt = reservedAt;
-  } else if (earliestFromLastCall > now) {
-    nextCallAt = earliestFromLastCall;
-    dispatchState.nextReservationAt = Math.max(dispatchState.nextReservationAt, nextCallAt + perBotSpacingMs);
-  }
-  if (nextCallAt !== null && nextCallAt > now) {
+  const nextCallAt = Math.max(now, earliestFromLastCall, reservedAt ?? now);
+  if (nextCallAt > now) {
     job.payload[dispatchReservationPayloadKey] = nextCallAt;
     queue.rescheduleCurrent(job, new Date(nextCallAt));
     logger.debug({ commentId, op, botAccountId, nextCallAt: new Date(nextCallAt) }, "comment qzone sync deferred for per-bot spacing");
     return;
   }
   delete job.payload[dispatchReservationPayloadKey];
-  dispatchState.lastStartedAt = now;
-  dispatchState.nextReservationAt = Math.max(dispatchState.nextReservationAt, now + perBotSpacingMs);
 
   try {
     if (op === "delete") {
@@ -753,11 +767,37 @@ async function handleCommentQZoneSync(
       const leased = await runWithActiveTenantLease(prisma, comment.tenantId, async (transaction) => {
         const fresh = await transaction.postComment.findUnique({
           where: { id: comment.id },
-          select: { qzoneSyncState: true, qzoneCommentId: true },
+          select: { qzoneSyncState: true, qzoneCommentId: true, replyToId: true, replyToQzoneCommentId: true },
         });
         if (!fresh || fresh.qzoneSyncState !== "delete_pending" || !fresh.qzoneCommentId) {
           return { skipped: true as const };
         }
+        if (fresh.replyToId || fresh.replyToQzoneCommentId) {
+          // 楼中楼 tid 只在所属根评论下唯一，顶层删除接口可能误删其它根评论：暂不调用远端删除接口。
+          await transaction.postComment.update({
+            where: { id: comment.id },
+            data: {
+              qzoneSyncState: "delete_failed",
+              qzoneSyncError: nativeReplyDeleteUnsupportedNote,
+              syncAttempts: 0,
+            },
+          });
+          await writeAuditLog({
+            tenantId: comment.tenantId,
+            actorId: null,
+            action: "post.comment.delete.failed",
+            targetType: "post",
+            targetId: comment.postId,
+            detail: {
+              displayId: comment.post.displayId,
+              commentId: comment.id,
+              attemptId: comment.attemptId,
+              reason: "nativeReplyRemoteDeleteUnsupported",
+            },
+          }, transaction);
+          return { skipped: true as const, unsupportedReply: true as const };
+        }
+        recordQZoneCall(dispatchState);
         await deleteQZoneEmotionComment({
           targetName,
           externalId: qzoneTid,
@@ -793,7 +833,11 @@ async function handleCommentQZoneSync(
         return;
       }
       if (leased.value.skipped) {
-        logger.debug({ commentId }, "comment qzone delete skipped: state changed");
+        if ("unsupportedReply" in leased.value) {
+          logger.info({ commentId, attemptId: attempt.id }, "comment qzone reply delete skipped: native reply deletion unsupported");
+        } else {
+          logger.debug({ commentId }, "comment qzone delete skipped: state changed");
+        }
         return;
       }
       triggerForceMetricRefresh(queue, comment.tenantId, attempt.id);
@@ -913,20 +957,22 @@ async function handleCommentQZoneSync(
     });
 
     const storedPhase = comment.qzoneSyncPhase ?? null;
-    const legacyPreviousPublishedWithoutId = storedPhase !== "reconciling"
+    const storedReconcilePhase = storedPhase === "reconciling" || storedPhase === "dispatching";
+    const legacyPreviousPublishedWithoutId = !storedReconcilePhase
       && comment.syncAttempts > 0
       && (comment.qzoneSyncError ?? "").startsWith(msgdetailResolveNote);
-    const reconciling = storedPhase === "reconciling" || legacyPreviousPublishedWithoutId;
+    const reconciling = storedReconcilePhase || legacyPreviousPublishedWithoutId;
     let finalContent: string | null = reconciling ? (comment.qzoneSyncSubmittedContent || null) : null;
     let finalViaAt = reconciling ? Boolean(comment.syncedViaAt) : false;
-    let resolvedCommentId: string | null = storedPhase === "reconciling" ? (comment.qzoneSyncResolvedId ?? null) : null;
+    let resolvedCommentId: string | null = storedReconcilePhase ? (comment.qzoneSyncResolvedId ?? null) : null;
     let publishResult: QZoneCommentPublishResult | null = null;
-    let preexistingExcludedIds = storedPhase === "reconciling" ? parseStringArray(comment.qzoneSyncExcludedIds) : [];
+    let preexistingExcludedIds = storedReconcilePhase ? parseStringArray(comment.qzoneSyncExcludedIds) : [];
 
     if (reconciling) {
-      // 已成功 POST 过：只解析/确认评论 id，任何情况下都不再重复 POST。
+      // 已成功 POST 或已持久化派发标记：只解析/确认评论 id，任何情况下都不再重复 POST。
       if (!resolvedCommentId) {
         const contents = finalContent ? [finalContent] : [plan.content, plan.fallbackContent];
+        recordQZoneCall(dispatchState);
         const snapshot = await fetchMsgDetailComments({ uin: botQqUin, tid: qzoneTid, cookies });
         const match = findPublishedCommentInSnapshot(snapshot, {
           mode: plan.mode,
@@ -957,6 +1003,7 @@ async function handleCommentQZoneSync(
       // 发布前取快照，记录已存在的同文案评论 id，避免 POST 后新评论尚未入快照时把旧评论误认成新评论。
       let preSnapshot: QZoneComment[];
       try {
+        recordQZoneCall(dispatchState);
         preSnapshot = await fetchMsgDetailComments({ uin: botQqUin, tid: qzoneTid, cookies });
       } catch (error) {
         await recordSyncFailure({
@@ -977,30 +1024,91 @@ async function handleCommentQZoneSync(
         replyToCommentId: plan.mode === "reply" ? plan.replyToCommentId : null,
       }));
 
+      // 先持久化派发标记与核对输入并提交事务，再调用 QZone POST：
+      // 即使 POST 成功后进程崩溃或标记回写失败，重试也只会进入只读核对，不会重复发表。
+      const marked = await runWithActiveTenantLease(prisma, comment.tenantId, async (transaction) => {
+        const fresh = await transaction.postComment.findUnique({
+          where: { id: comment.id },
+          select: { status: true, qzoneSyncState: true, qzoneSyncPhase: true },
+        });
+        if (!fresh || fresh.status !== "visible" || fresh.qzoneSyncState !== "pending" || fresh.qzoneSyncPhase !== null) {
+          return { skipped: true as const };
+        }
+        await transaction.postComment.update({
+          where: { id: comment.id },
+          data: {
+            qzoneSyncPhase: "dispatching",
+            qzoneSyncSubmittedContent: null,
+            qzoneSyncExcludedIds: (preexistingExcludedIds.length > 0 ? preexistingExcludedIds : DbNull) as Prisma.InputJsonValue,
+            qzoneSyncResolvedId: null,
+            syncedViaAt: false,
+            qzoneSyncError: null,
+            syncAttempts: 0,
+          },
+        });
+        return { skipped: false as const };
+      });
+      if (!marked.active) {
+        logger.info({ commentId, attemptId: attempt.id }, "comment qzone publish dispatch marker skipped for inactive tenant");
+        return;
+      }
+      if (marked.value.skipped) {
+        logger.debug({ commentId }, "comment qzone publish dispatch marker skipped: state changed");
+        return;
+      }
+
       let published;
       try {
         const dispatch = await runWithActiveTenantLease(prisma, comment.tenantId, async (transaction) => {
           const fresh = await transaction.postComment.findUnique({
             where: { id: comment.id },
-            select: { status: true, qzoneSyncState: true },
+            select: { status: true, qzoneSyncState: true, qzoneSyncPhase: true },
           });
-          if (!fresh || fresh.status !== "visible" || fresh.qzoneSyncState !== "pending") {
+          if (!fresh || fresh.status !== "visible" || fresh.qzoneSyncState !== "pending" || fresh.qzoneSyncPhase !== "dispatching") {
             return { skipped: true as const };
           }
-          const result = await executePublishCall({ plan, targetName, externalId: qzoneTid, cookies });
-          // 与远端 POST 同一租约事务持久化对账阶段，后续审计/快照解析/收尾失败都不会触发重复 POST。
-          await transaction.postComment.update({
-            where: { id: comment.id },
-            data: {
-              qzoneSyncPhase: "reconciling",
-              qzoneSyncSubmittedContent: result.content,
-              qzoneSyncExcludedIds: preexistingExcludedIds as Prisma.InputJsonValue,
-              syncedViaAt: result.result.viaAt && !result.usedFallback,
-              qzoneSyncError: null,
-              syncAttempts: 0,
-            },
-          });
-          return { skipped: false as const, published: result };
+          try {
+            const result = await executePublishCall({
+              plan,
+              targetName,
+              externalId: qzoneTid,
+              cookies,
+              beforeCall: () => recordQZoneCall(dispatchState),
+            });
+            // 与远端 POST 同一租约事务持久化对账阶段，后续审计/快照解析/收尾失败都不会触发重复 POST。
+            await transaction.postComment.update({
+              where: { id: comment.id },
+              data: {
+                qzoneSyncPhase: "reconciling",
+                qzoneSyncSubmittedContent: result.content,
+                qzoneSyncExcludedIds: (preexistingExcludedIds.length > 0 ? preexistingExcludedIds : DbNull) as Prisma.InputJsonValue,
+                qzoneSyncResolvedId: null,
+                syncedViaAt: result.result.viaAt && !result.usedFallback,
+                qzoneSyncError: null,
+                syncAttempts: 0,
+              },
+            });
+            return { skipped: false as const, published: result };
+          } catch (error) {
+            if (isAmbiguousQZonePublishFailure(error)) {
+              // 超时/断连等结果未知：保留已提交的 dispatching 标记，下次只做核对不再 POST。
+              return { skipped: false as const, error, ambiguous: true as const };
+            }
+            // 明确的发送前校验失败或业务拒绝：远端未产生评论，清除标记允许下次正常重试 POST。
+            await transaction.postComment.update({
+              where: { id: comment.id },
+              data: {
+                qzoneSyncPhase: null,
+                qzoneSyncSubmittedContent: null,
+                qzoneSyncExcludedIds: DbNull,
+                qzoneSyncResolvedId: null,
+                syncedViaAt: null,
+                qzoneSyncError: null,
+                syncAttempts: 0,
+              },
+            });
+            return { skipped: false as const, error, ambiguous: false as const };
+          }
         });
         if (!dispatch.active) {
           logger.info({ commentId, attemptId: attempt.id }, "comment qzone publish skipped for inactive tenant");
@@ -1008,6 +1116,18 @@ async function handleCommentQZoneSync(
         }
         if (dispatch.value.skipped) {
           logger.debug({ commentId }, "comment qzone publish skipped: state changed");
+          return;
+        }
+        if ("error" in dispatch.value) {
+          await recordSyncFailure({
+            comment,
+            op,
+            message: dispatch.value.error instanceof Error ? dispatch.value.error.message : "QZone 评论发表失败",
+            verbose: errorVerbose(dispatch.value.error),
+            queue,
+            job,
+            logger,
+          });
           return;
         }
         published = dispatch.value.published;
@@ -1045,6 +1165,7 @@ async function handleCommentQZoneSync(
       // 发表接口返回的 id 尚未与 msgdetail 快照 id 空间做真实墙联调确认：
       // 统一以 msgdetail 匹配解析 id，保证删除/挂载/通知三处共用同一 id 空间。
       try {
+        recordQZoneCall(dispatchState);
         const snapshot = await fetchMsgDetailComments({ uin: botQqUin, tid: qzoneTid, cookies });
         const match = findPublishedCommentInSnapshot(snapshot, {
           mode: plan.mode,
@@ -1093,7 +1214,7 @@ async function handleCommentQZoneSync(
           qzoneSyncResolvedId: resolvedCommentId,
           syncedViaAt: finalViaAt,
           qzoneSyncError: null,
-          ...(storedPhase === "reconciling"
+          ...(storedReconcilePhase
             ? {}
             : {
                 qzoneSyncExcludedIds: (preexistingExcludedIds.length > 0 ? preexistingExcludedIds : DbNull) as Prisma.InputJsonValue,
@@ -1156,30 +1277,35 @@ async function handleCommentQZoneSync(
       logger.info({ commentId, attemptId: attempt.id, qzoneCommentId: resolvedCommentId }, "comment deleted during publish; scheduled qzone cleanup");
       return;
     }
-    triggerForceMetricRefresh(queue, comment.tenantId, attempt.id);
-    if (comment.attemptId) {
-      // 父评论刚拿到空间 id：把等待中的子回复立即入队，不必等恢复扫描。
-      const waitingChildren = await prisma.postComment.findMany({
-        where: {
-          tenantId: comment.tenantId,
-          attemptId: comment.attemptId,
-          replyToId: comment.id,
-          status: "visible",
-          qzoneSyncState: "pending",
-        },
-        select: { id: true },
-      });
-      for (const child of waitingChildren) {
-        queue.enqueueUnique(
-          {
-            name: "syncQZoneComment",
+    try {
+      triggerForceMetricRefresh(queue, comment.tenantId, attempt.id);
+      if (comment.attemptId) {
+        // 父评论刚拿到空间 id：把等待中的子回复立即入队，不必等恢复扫描。
+        const waitingChildren = await prisma.postComment.findMany({
+          where: {
             tenantId: comment.tenantId,
-            payload: { commentId: child.id, op: "publish" },
-            runAt: new Date(),
+            attemptId: comment.attemptId,
+            replyToId: comment.id,
+            status: "visible",
+            qzoneSyncState: "pending",
           },
-          `syncQZoneComment:${child.id}`,
-        );
+          select: { id: true },
+        });
+        for (const child of waitingChildren) {
+          queue.enqueueUnique(
+            {
+              name: "syncQZoneComment",
+              tenantId: comment.tenantId,
+              payload: { commentId: child.id, op: "publish" },
+              runAt: new Date(),
+            },
+            `syncQZoneComment:${child.id}`,
+          );
+        }
       }
+    } catch (error) {
+      // 父评论已提交为 synced：子任务调度失败不能回滚父评论状态，等待子任务恢复扫描处理。
+      logger.warn({ error, commentId, attemptId: attempt.id }, "comment qzone sync child scheduling failed after finalization");
     }
     logger.info({ commentId, attemptId: attempt.id, qzoneCommentId: resolvedCommentId, viaAt: finalViaAt }, "comment qzone sync succeeded");
   } catch (error) {

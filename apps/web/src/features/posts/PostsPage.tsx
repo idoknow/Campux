@@ -408,7 +408,7 @@ export function PostsPage({
   const [busyManualRecallKey, setBusyManualRecallKey] = useState("");
   // 无 Bot 模式：「退回待发布」处理中的稿件 id。
   const [busyManualRevertKey, setBusyManualRevertKey] = useState("");
-  // 「那年今日」面板在挂载时拉取数据：评论删除 / 指标刷新后递增此 key 强制重挂载重拉。
+  // 「那年今日」面板通过 reloadKey 后台重拉数据（不重挂载），删除评论 / 指标刷新后保留评论草稿。
   const [historyPanelReloadKey, setHistoryPanelReloadKey] = useState(0);
   const [autoFollowBusy, setAutoFollowBusy] = useState(false);
   const [approveAllOpen, setApproveAllOpen] = useState(false);
@@ -1714,13 +1714,15 @@ export function PostsPage({
       return false;
     }
     toast.success("评论已删除。");
-    // 删除已经成功：后续整页刷新失败不能让调用方误判为删除失败而跳过评论区本地重载。
+    // 删除已经成功：只做静默刷新，避免进入加载态卸载评论面板而丢失未发送草稿与回复目标。
     try {
-      await refreshAll();
+      if (activeTab === "published") {
+        await refreshPublishedFeedSilently();
+      }
     } catch {
-      // 忽略整页刷新失败，评论区会在本地重新拉取。
+      // 忽略静默刷新失败，评论区会在本地重新拉取。
     }
-    // 「那年今日」面板只在挂载时拉数据，删除评论后重挂载让历史标签页同步。
+    // 「那年今日」面板改为后台重拉（不重挂载），保留已挂载评论区的草稿。
     setHistoryPanelReloadKey((key) => key + 1);
     setBusyCommentKey("");
     return true;
@@ -2299,9 +2301,9 @@ export function PostsPage({
         </TabsContent>
         {showHistoryTab ? (
           <TabsContent value="history" className="mt-3 min-h-0 flex-1 overflow-y-auto pb-24 pr-1 md:pb-6">
-            {/* key 递增时强制重挂载：面板只在挂载时拉数据，删除评论 / 指标刷新后靠它同步。 */}
+            {/* 递增 reloadKey 让面板后台重拉数据，不重挂载评论面板（保留草稿）。 */}
             <TodayInHistoryPanel
-                key={historyPanelReloadKey}
+                reloadKey={historyPanelReloadKey}
                 renderItem={(item) => (
                   <PublishedFeedCard
                     item={item}

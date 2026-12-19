@@ -255,14 +255,14 @@ describe("findPublishedCommentInSnapshot", () => {
     });
     expect(match?.id).toBe("r-new");
 
-    // 父评论 id 本身是楼中楼 tid 时，退回到包含该 id 的顶层评论容器内匹配。
+    // 传入的 parentId 始终按 QZone 顶层评论 id 精确匹配；即使该 id 恰好是另一根下的楼中楼 tid，也不能串根匹配。
     const nested = findPublishedCommentInSnapshot(snapshot, {
       mode: "reply",
       botQqUin: "10001",
       contents: ["@A B：回复"],
       replyToCommentId: "r-old",
     });
-    expect(nested?.id).toBe("r-new");
+    expect(nested).toBeNull();
   });
 
   test("returns null when the intended parent container is missing", () => {

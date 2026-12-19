@@ -419,6 +419,7 @@ export async function runCommentQzoneReplyNotifyTick(
       qzoneCommentId: true,
       replyToId: true,
       replyToQzoneCommentId: true,
+      qzoneSyncState: true,
     },
   });
   const rowsByAttempt = new Map<string, typeof syncedRows>();
@@ -444,11 +445,22 @@ export async function runCommentQzoneReplyNotifyTick(
     return null;
   };
   const syncedReplyIdsByAttempt = new Map<string, Map<string, Set<string>>>();
+  // 正在同步中的网页回复在快照里可能已出现墙号镜像，但尚未写回 qzoneCommentId：
+  // 先记录这些根评论，轮询时暂缓通知墙号发出的歧义回复，等核对完成后再按真实 id 过滤。
+  const pendingMirrorRootsByAttempt = new Map<string, Set<string>>();
   for (const [attemptId, rows] of rowsByAttempt) {
     const byId = new Map(rows.map((row) => [row.id, row]));
     const byRoot = new Map<string, Set<string>>();
+    const pendingMirrorRoots = new Set<string>();
     for (const row of rows) {
-      if (!row.qzoneCommentId || (!row.replyToId && !row.replyToQzoneCommentId)) continue;
+      if (!row.qzoneCommentId) {
+        if (row.qzoneSyncState === "pending" && (row.replyToId || row.replyToQzoneCommentId)) {
+          const rootId = resolveRootQzoneId(row, byId);
+          if (rootId) pendingMirrorRoots.add(rootId);
+        }
+        continue;
+      }
+      if (!row.replyToId && !row.replyToQzoneCommentId) continue;
       const rootId = resolveRootQzoneId(row, byId);
       if (!rootId) continue;
       const set = byRoot.get(rootId) ?? new Set<string>();
@@ -456,6 +468,7 @@ export async function runCommentQzoneReplyNotifyTick(
       byRoot.set(rootId, set);
     }
     syncedReplyIdsByAttempt.set(attemptId, byRoot);
+    pendingMirrorRootsByAttempt.set(attemptId, pendingMirrorRoots);
   }
 
   const groups = new Map<string, typeof syncCandidates>();
@@ -546,7 +559,12 @@ export async function runCommentQzoneReplyNotifyTick(
       const syncedReplyIds = candidate.qzoneCommentId
         ? syncedReplyIdsByAttempt.get(attemptId)?.get(candidate.qzoneCommentId) ?? new Set<string>()
         : new Set<string>();
-      const newReplies = collectNewReplies(candidate, snapshot, syncedReplyIds);
+      const hasPendingMirror = Boolean(
+        candidate.qzoneCommentId && pendingMirrorRootsByAttempt.get(attemptId)?.has(candidate.qzoneCommentId),
+      );
+      const newReplies = collectNewReplies(candidate, snapshot, syncedReplyIds).filter((reply) => (
+        !(hasPendingMirror && reply.uin === botQqUin)
+      ));
       if (newReplies.length === 0) {
         continue;
       }
