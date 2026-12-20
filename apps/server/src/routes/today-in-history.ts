@@ -6,7 +6,7 @@ import { serializeAssignedPostTags } from "../lib/post-tags";
 import type { SerializedAssignedPostTag } from "../lib/post-tags";
 import { prisma } from "../lib/prisma";
 import type { BatchFeedInput, PublishedFeedItem, SingleFeedInput } from "../lib/published-feed";
-import { buildPublishedFeed } from "../lib/published-feed";
+import { buildPublishedFeed, withAttemptFallbackMetrics } from "../lib/published-feed";
 
 const tz = "Asia/Shanghai";
 
@@ -130,7 +130,26 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
         batchItem: { is: null },
         updatedAt: { gte: windowStart, lt: windowEnd },
       },
-      include: { author: authorSelect, tagAssignments: tagInclude, qzonePostMetrics: metricInclude },
+      include: {
+        author: authorSelect,
+        tagAssignments: tagInclude,
+        qzonePostMetrics: metricInclude,
+        publishAttempts: {
+          select: {
+            id: true,
+            status: true,
+            qzoneTid: true,
+            publishTarget: {
+              select: {
+                type: true,
+                enabled: true,
+                displayName: true,
+                botAccount: { select: { displayName: true, qqUin: true } },
+              },
+            },
+          },
+        },
+      },
       orderBy: { updatedAt: "desc" },
     });
 
@@ -148,7 +167,19 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
           orderBy: { position: "asc" },
           include: { post: { include: { author: authorSelect, tagAssignments: tagInclude } } },
         },
-        attempts: { include: { qzonePostMetrics: metricInclude } },
+        attempts: {
+          include: {
+            qzonePostMetrics: metricInclude,
+            publishTarget: {
+              select: {
+                type: true,
+                enabled: true,
+                displayName: true,
+                botAccount: { select: { displayName: true, qqUin: true } },
+              },
+            },
+          },
+        },
       },
       orderBy: { flushedAt: "desc" },
     });
@@ -182,7 +213,7 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
             tags: serializeAssignedPostTags(post.tagAssignments),
           },
           publishedAt: post.updatedAt,
-          metrics: post.qzonePostMetrics,
+          metrics: withAttemptFallbackMetrics(post.qzonePostMetrics, post.publishAttempts),
         });
       }
       if (list.length > 0) singlesPerYear.set(year, list);
@@ -215,7 +246,10 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
               : null,
             tags: serializeAssignedPostTags(post.tagAssignments),
           })),
-          metrics: batch.attempts.flatMap((attempt: { qzonePostMetrics: typeof batch.attempts[number]["qzonePostMetrics"] }) => attempt.qzonePostMetrics),
+          metrics: withAttemptFallbackMetrics(
+            batch.attempts.flatMap((attempt: { qzonePostMetrics: typeof batch.attempts[number]["qzonePostMetrics"] }) => attempt.qzonePostMetrics),
+            batch.attempts,
+          ),
         });
       }
       if (postsForYear.length > 0) batchesPerYear.set(year, postsForYear);

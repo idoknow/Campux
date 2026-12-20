@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildPublishedFeed, filterPublishedFeedByTag, type BatchFeedInput, type RawFeedPost, type SingleFeedInput } from "./published-feed";
+import { buildPublishedFeed, filterPublishedFeedByTag, withAttemptFallbackMetrics, type BatchFeedInput, type RawFeedPost, type SingleFeedInput } from "./published-feed";
 import type { PostQZoneMetric } from "./posts";
 
 function makePost(overrides: Partial<RawFeedPost> & { id: string; displayId: number }): RawFeedPost {
@@ -169,6 +169,103 @@ describe("buildPublishedFeed", () => {
     const items = buildPublishedFeed({ singles, batches: [], viewerIsReviewer: false });
     expect(items.find((item) => item.key === "auto")?.hasPublishRecord).toBe(true);
     expect(items.find((item) => item.key === "manual")?.hasPublishRecord).toBe(false);
+  });
+
+  test("withAttemptFallbackMetrics：成功的多墙号发布记录缺少指标时补齐评论区目标", () => {
+    const attempts = [
+      {
+        id: "attempt-a",
+        status: "succeeded",
+        qzoneTid: "tid-a",
+        publishTarget: {
+          type: "qzone",
+          enabled: true,
+          displayName: "墙A",
+          botAccount: { displayName: "墙号A", qqUin: BigInt(20001) },
+        },
+      },
+      {
+        id: "attempt-b",
+        status: "succeeded",
+        qzoneTid: "tid-b",
+        publishTarget: {
+          type: "qzone",
+          enabled: true,
+          displayName: "墙B",
+          botAccount: { displayName: "墙号B", qqUin: BigInt(20002) },
+        },
+      },
+    ];
+    const metrics = withAttemptFallbackMetrics([], attempts);
+    expect(metrics).toHaveLength(2);
+    const items = buildPublishedFeed({
+      singles: [{
+        post: makePost({ id: "p1", displayId: 1 }),
+        publishedAt: new Date("2026-06-08T02:00:00Z"),
+        metrics,
+      }],
+      batches: [],
+      viewerIsReviewer: false,
+    });
+    const stats = items[0]!.qzoneStats;
+    expect(stats?.targets.map((target) => target.attemptId)).toEqual(["attempt-a", "attempt-b"]);
+    expect(stats?.targets.map((target) => target.targetName)).toEqual(["墙A", "墙B"]);
+    expect(stats?.targets.map((target) => target.botName)).toEqual(["墙号A", "墙号B"]);
+    expect(stats?.targets.every((target) => target.checkedAt === null && target.lastError === null)).toBe(true);
+    // 占位目标没有成功计数，但不影响评论区的 attemptId 绑定。
+    expect(stats?.visitorCount).toBeNull();
+    expect(stats?.commentCount).toBeNull();
+  });
+
+  test("withAttemptFallbackMetrics：已有指标不重复，未成功/禁用/非 QZone 记录不生成占位目标", () => {
+    const metric = makeMetric({
+      qzoneTid: "tid-a",
+      publishAttempt: {
+        id: "attempt-a",
+        publishTarget: { displayName: "墙A", botAccount: { displayName: "墙号A", qqUin: BigInt(20001) } },
+      },
+    });
+    const metrics = withAttemptFallbackMetrics([metric], [
+      {
+        id: "attempt-a",
+        status: "succeeded",
+        qzoneTid: "tid-a",
+        publishTarget: { type: "qzone", enabled: true, displayName: "墙A", botAccount: { displayName: "墙号A", qqUin: BigInt(20001) } },
+      },
+      {
+        id: "attempt-b",
+        status: "succeeded",
+        qzoneTid: "tid-b",
+        publishTarget: { type: "qzone", enabled: true, displayName: "墙B", botAccount: { displayName: "墙号B", qqUin: BigInt(20002) } },
+      },
+      {
+        id: "attempt-failed",
+        status: "failed",
+        qzoneTid: "tid-failed",
+        publishTarget: { type: "qzone", enabled: true, displayName: "失败墙", botAccount: null },
+      },
+      {
+        id: "attempt-disabled",
+        status: "succeeded",
+        qzoneTid: "tid-disabled",
+        publishTarget: { type: "qzone", enabled: false, displayName: "禁用墙", botAccount: null },
+      },
+      {
+        id: "attempt-other",
+        status: "succeeded",
+        qzoneTid: "tid-other",
+        publishTarget: { type: "weibo", enabled: true, displayName: "其他目标", botAccount: null },
+      },
+      {
+        id: "attempt-no-tid",
+        status: "succeeded",
+        qzoneTid: null,
+        publishTarget: { type: "qzone", enabled: true, displayName: "无说说", botAccount: null },
+      },
+    ]);
+    expect(metrics.map((item) => item.publishAttempt?.id)).toEqual(["attempt-a", "attempt-b"]);
+    expect(metrics[1]!.publishAttempt?.publishTarget?.displayName).toBe("墙B");
+    expect(metrics[1]!.publishAttempt?.publishTarget?.botAccount?.qqUin).toBe(BigInt(20002));
   });
 
   test("按标签过滤 single 和 batch feed", () => {

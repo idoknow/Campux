@@ -166,6 +166,74 @@ export function buildPublishedFeed(input: {
   );
 }
 
+export type QZoneAttemptTargetInfo = {
+  type: string;
+  enabled: boolean;
+  displayName: string;
+  botAccount?: {
+    displayName: string;
+    qqUin: bigint;
+  } | null;
+};
+
+export type QZoneAttemptFallbackSource = {
+  id: string;
+  status: string;
+  qzoneTid: string | null;
+  publishTarget?: QZoneAttemptTargetInfo | null;
+};
+
+/**
+ * 指标快照由独立的刷新任务异步生成（刚发布、刷新任务排队中或被跳过时都可能还没有）。
+ * 评论线程挂在发布记录上而不是指标上：为缺少指标的已成功 QZone 发布记录补齐占位目标，
+ * 让多墙号卡片始终按墙号/发布记录展示评论区，而不是退化成无 attemptId 的站内评论区
+ * （服务端会因稿件存在成功的 QZone 发布记录而返回“请指定要评论的墙号”）。
+ */
+export function withAttemptFallbackMetrics(
+  metrics: PostQZoneMetric[],
+  attempts: QZoneAttemptFallbackSource[] | undefined,
+): PostQZoneMetric[] {
+  if (!attempts || attempts.length === 0) {
+    return metrics;
+  }
+  const coveredAttemptIds = new Set(
+    metrics.map((metric) => metric.publishAttempt?.id).filter((id): id is string => Boolean(id)),
+  );
+  const fallback: PostQZoneMetric[] = [];
+  for (const attempt of attempts) {
+    const target = attempt.publishTarget;
+    if (
+      attempt.status !== "succeeded"
+      || !attempt.qzoneTid
+      || !target
+      || target.type !== "qzone"
+      || target.enabled !== true
+      || coveredAttemptIds.has(attempt.id)
+    ) {
+      continue;
+    }
+    coveredAttemptIds.add(attempt.id);
+    fallback.push({
+      visitorCount: null,
+      likeCount: null,
+      commentCount: null,
+      forwardCount: null,
+      comments: [],
+      lastError: null,
+      checkedAt: null,
+      qzoneTid: attempt.qzoneTid,
+      publishAttempt: {
+        id: attempt.id,
+        publishTarget: {
+          displayName: target.displayName,
+          ...(target.botAccount ? { botAccount: target.botAccount } : {}),
+        },
+      },
+    });
+  }
+  return fallback.length > 0 ? [...metrics, ...fallback] : metrics;
+}
+
 export function filterPublishedFeedByTag(items: PublishedFeedItem[], tag: string | null | undefined): PublishedFeedItem[] {
   const normalized = tag?.trim();
   if (!normalized || normalized === "all") {
