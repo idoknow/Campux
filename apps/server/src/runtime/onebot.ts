@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import type { FastifyBaseLogger } from "fastify";
 import type { CampuxConfig } from "@campux/config";
+import { AUTO_MODERATION_ACTION_LABELS, POST_REVIEW_ACTION_LABELS, POST_REVIEW_ANALYSIS_STATUS_LABELS, POST_REVIEW_RISK_LABELS, localizePostReviewTerm } from "@campux/domain";
 import type { EventBus } from "@campux/plugin";
 import { getStorageDriver, QZoneRecallError, setQZoneEmotionPrivate } from "@campux/integrations";
 import { Prisma, TransactionIsolationLevel, hashPassword, isTransactionSerializationFailure } from "@campux/db";
@@ -289,16 +290,26 @@ export function resolvePrivateForwardGroupId(bot: { privateForwardGroupId?: stri
 }
 
 export function buildAiReviewForwardNodes(displayId: number, review: NonNullable<ReturnType<typeof parsePostReviewAnalysisRecord>>): Array<{ type: "node"; data: { name: string; nickname: string; uin: string; user_id: string; qq: string; content: OneBotMessageSegment[] } }> {
-  const lines = [`AI 辅助审核 #${displayId}（${review.mode === "assist" ? "仅供参考" : "自动审核"}；不替代人工判断）`, `分析状态：${review.status}`];
+  const statusLabel = POST_REVIEW_ANALYSIS_STATUS_LABELS[review.status];
+  const lines = [`AI 辅助审核 #${displayId}（${review.mode === "assist" ? "仅供参考" : review.mode === "shadow" ? "影子模式 · 仅供对比" : "自动审核"}；不替代人工判断）`, `分析状态：${statusLabel}`];
   if (review.status === "completed" && review.assessment) {
     const a = review.assessment;
-    lines.push(`风险：${a.riskLevel}`, `建议：${a.suggestedAction}`, `置信度：${a.confidence}`, `类别：${a.categories.join("、") || "无"}`, `理由：${a.reasons.join("；")}`);
-    for (const finding of a.sensitiveFindings) lines.push(`发现：${finding.type} — 相关细节已隐藏，请在受控审核界面查看`);
-    if (a.maskedText) lines.push(`脱敏建议：${a.maskedText}`);
-    if (a.rewrittenText) lines.push(`改写建议：${a.rewrittenText}`);
+    lines.push(
+      `风险：${POST_REVIEW_RISK_LABELS[a.riskLevel] ?? a.riskLevel}`,
+      `建议：${POST_REVIEW_ACTION_LABELS[a.suggestedAction] ?? a.suggestedAction}`,
+      `置信度：${Math.round(a.confidence * 100)}%`,
+      `类别：${a.categories.map(localizePostReviewTerm).join("、") || "无"}`,
+      `理由：${a.reasons.join("；")}`,
+    );
+    for (const finding of a.sensitiveFindings) lines.push(`发现：${localizePostReviewTerm(finding.type)} — 相关细节已隐藏，请在受控审核界面查看`);
     if (a.rejectionReason) lines.push(`拒绝理由建议：${a.rejectionReason}`);
   } else lines.push("AI 未能完成分析，请人工审核，不要据此推断稿件安全或违规。");
-  if (review.mode === "auto") lines.push(`自动决定：${review.autoDecision ?? "人工审核"}`, `决定说明：${review.autoDecisionReason ?? "请以人工审核为准"}`);
+  if (review.mode === "auto") {
+    const autoDecisionLabel = review.autoDecision && Object.hasOwn(AUTO_MODERATION_ACTION_LABELS, review.autoDecision)
+      ? AUTO_MODERATION_ACTION_LABELS[review.autoDecision as keyof typeof AUTO_MODERATION_ACTION_LABELS]
+      : "转人工审核";
+    lines.push(`自动决定：${autoDecisionLabel}`, `决定说明：${review.autoDecisionReason ?? "请以人工审核为准"}`);
+  }
   const text = lines.join("\n");
   return [{ type: "node", data: { name: "Campux AI 审核助手", nickname: "Campux AI 审核助手", uin: "0", user_id: "0", qq: "0", content: [{ type: "text", data: { text } }] } }];
 }

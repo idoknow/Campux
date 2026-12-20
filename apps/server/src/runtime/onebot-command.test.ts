@@ -838,12 +838,35 @@ describe("AI 审核辅助合并转发", () => {
     expect(node?.data.content[0]?.data?.text).not.toContain("可能指向具体个人");
     expect(node?.data.content[0]?.data?.text).not.toContain("某同学");
     expect(node?.data.content[0]?.data?.text).toContain("AI 辅助审核 #42");
+    const text = String(node?.data.content[0]?.data?.text);
+    expect(text).toContain("分析状态：分析完成");
+    expect(text).toContain("风险：中风险");
+    expect(text).toContain("建议：建议人工复核");
+    expect(text).not.toMatch(/completed|medium|manual_review|approve|reject/);
+  });
+
+  test("不再输出改写/脱敏建议，且英文枚举全部显示为中文", () => {
+    const [node] = buildAiReviewForwardNodes(7, {
+      mode: "assist", status: "completed",
+      assessment: { riskLevel: "high", categories: ["privacy", "campus_news"], sensitiveFindings: [{ type: "phone", excerpt: "138", reason: "手机号" }], suggestedAction: "reject", reasons: ["泄露个人信息"], confidence: 0.9, maskedText: "脱敏后的整段内容", rewrittenText: "改写后的整段内容", rejectionReason: "违反第三条规则" },
+    });
+    const text = String(node?.data.content[0]?.data?.text);
+    expect(text).not.toContain("改写建议");
+    expect(text).not.toContain("改写后的整段内容");
+    expect(text).not.toContain("脱敏建议");
+    expect(text).not.toContain("脱敏后的整段内容");
+    expect(text).toContain("类别：隐私、校园资讯");
+    expect(text).toContain("发现：手机号");
+    expect(text).toContain("风险：高风险");
+    expect(text).toContain("建议：建议拒绝");
   });
 
   test("auto模式与分析失败均明确提示人工复核", () => {
     const [auto] = buildAiReviewForwardNodes(3, { mode: "auto", status: "completed", autoDecision: "manual_review", autoDecisionReason: "不确定" });
     const [failed] = buildAiReviewForwardNodes(4, { mode: "assist", status: "failed" });
-    expect(auto?.data.content[0]?.data?.text).toContain("自动决定：manual_review");
+    expect(auto?.data.content[0]?.data?.text).toContain("自动决定：转人工审核");
+    expect(auto?.data.content[0]?.data?.text).not.toContain("manual_review");
+    expect(failed?.data.content[0]?.data?.text).toContain("分析状态：分析失败");
     expect(failed?.data.content[0]?.data?.text).toContain("请人工审核");
   });
 });
