@@ -69,7 +69,7 @@ export type PublishedFeedItem = {
   manualPublishedAt?: string | null;
   /** 是否存在可自动撤回的 QZone 发布记录（发布尝试带 qzoneTid / externalId）；false 表示需手动删除说说后确认。 */
   hasPublishRecord?: boolean;
-  /** 是否存在指向 QZone 的发布尝试（不限成功/失败/重试/禁用）；为 true 时不再渲染无 attemptId 的站内评论区。 */
+  /** 是否存在启用的 QZone 发布尝试（不限成功/失败/重试/跳过状态）；为 true 时不再渲染无 attemptId 的站内评论区。 */
   hasQZoneAttempt?: boolean;
 };
 
@@ -118,7 +118,7 @@ export type SingleFeedInput = {
   manualPublishedAt?: Date | null;
   /** 是否存在可自动撤回的 QZone 发布记录（发布尝试带 qzoneTid / externalId）。 */
   hasPublishRecord?: boolean;
-  /** 是否存在指向 QZone 的发布尝试（不限状态与启用状态）。 */
+  /** 是否存在启用的 QZone 发布尝试（不限成功/失败/重试/跳过状态）。 */
   hasQZoneAttempt?: boolean;
 };
 
@@ -127,7 +127,7 @@ export type BatchFeedInput = {
   publishedAt: Date | null;
   posts: RawFeedPost[]; // 已按 position 升序
   metrics: PostQZoneMetric[];
-  /** 是否存在指向 QZone 的发布尝试（不限状态与启用状态）。 */
+  /** 是否存在启用的 QZone 发布尝试（不限成功/失败/重试/跳过状态）。 */
   hasQZoneAttempt?: boolean;
 };
 

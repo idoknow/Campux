@@ -535,7 +535,7 @@ export type PublishedFeedItem = {
   manualPublishedAt?: string | null;
   /** 是否存在可自动撤回的 QZone 发布记录；false 表示需要手动删除说说后确认 */
   hasPublishRecord?: boolean;
-  /** 是否存在指向 QZone 的发布尝试（不限成功/失败/重试/禁用）；为 true 时不再渲染无 attemptId 的站内评论区 */
+  /** 是否存在启用的 QZone 发布尝试（不限成功/失败/重试/跳过状态）；为 true 时不再渲染无 attemptId 的站内评论区 */
   hasQZoneAttempt?: boolean;
 };
 

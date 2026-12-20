@@ -4360,7 +4360,7 @@ function PublishedFeedCard({
           postId={item.posts[0]?.id ?? ""}
           onDeleteComment={onDeleteComment}
         />
-        {/* 仅无任何 QZone 发布尝试的已发布稿件（手动发布等）渲染纯站内评论区；QZone 目标被隐藏（失败/重试中/禁用）时保持隐藏 */}
+        {/* 仅无启用的 QZone 发布尝试的已发布稿件（手动发布、仅禁用目标等）渲染纯站内评论区；QZone 目标失败/重试中时保持隐藏 */}
         {enableWebComments && !hasTargets && item.hasQZoneAttempt !== true && item.posts[0] ? (
           <CommentsPanel
             postId={item.posts[0].id}

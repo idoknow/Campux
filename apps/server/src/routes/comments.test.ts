@@ -218,6 +218,24 @@ describe("GET /api/posts/:postId/comments", () => {
     expect(state.lastCreateData).toBeNull();
   });
 
+  test("allows site thread when the only QZone target is disabled", async () => {
+    setAutoPost();
+    setAttempt({ publishTarget: { displayName: "禁用墙", type: "qzone", enabled: false } });
+    const getResponse = await app.inject({
+      method: "GET",
+      url: `/api/posts/${postId}/comments`,
+    });
+    expect(getResponse.statusCode).toBe(200);
+    expect(getResponse.json().thread.attemptId).toBeNull();
+    const postResponse = await app.inject({
+      method: "POST",
+      url: `/api/posts/${postId}/comments`,
+      payload: { content: "禁用墙稿件站内评论" },
+    });
+    expect(postResponse.statusCode).toBe(201);
+    expect(state.lastCreateData.attemptId).toBeNull();
+  });
+
   test("requires attemptId when post has a succeeded QZone attempt", async () => {
     setAutoPost();
     setAttempt();

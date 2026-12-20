@@ -293,9 +293,10 @@ async function handleQZonePostMetricRefresh(
     // 未再出现的已删评论原样保留在末尾，且不产生重复条目。
     const previousMetric = await transaction.qZonePostMetric.findUnique({
       where: { publishAttemptId: attempt.id },
-      select: { comments: true },
+      select: { comments: true, qzoneTid: true },
     });
-    const previousComments = Array.isArray(previousMetric?.comments)
+    // 仅同一 QZone 线程才继承已删除标记；重发后的新线程不得带入旧线程的删除留痕。
+    const previousComments = previousMetric?.qzoneTid === qzoneTid && Array.isArray(previousMetric.comments)
       ? (previousMetric.comments as Array<Record<string, unknown>>)
       : [];
     const previousDeletedById = new Map(
@@ -443,8 +444,11 @@ async function upsertMetricFailure(
     where: { publishAttemptId: attempt.id },
     select: { qzoneTid: true },
   });
-  // 重新发布后 refresh 失败会把新 tid 写回旧指标行；旧 tid 的计数与评论快照不能继续挂在新说说上。
-  const resetStaleSnapshot = Boolean(existingMetric && existingMetric.qzoneTid !== qzoneTid);
+  // 重新发布后 refresh 失败时保留旧线程的快照（旧 tid 仍与当前 attempt 不一致，读取侧会把它过滤掉），
+  // 不能把旧线程的计数/评论改挂到新 tid 上，也不在失败时抹掉旧线程的删除留痕。
+  if (existingMetric && existingMetric.qzoneTid !== qzoneTid) {
+    return;
+  }
   await client.qZonePostMetric.upsert({
     where: {
       publishAttemptId: attempt.id,
@@ -464,15 +468,6 @@ async function upsertMetricFailure(
       publishTargetId: attempt.publishTargetId,
       botAccountId: attempt.publishTarget.botAccountId,
       qzoneTid,
-      ...(resetStaleSnapshot
-        ? {
-            visitorCount: null,
-            likeCount: null,
-            commentCount: null,
-            forwardCount: null,
-            comments: JsonNull,
-          }
-        : {}),
       lastError,
       lastVerbose: verbose ?? JsonNull,
       checkedAt: new Date(),
