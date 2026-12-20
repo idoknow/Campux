@@ -1487,6 +1487,13 @@ export async function schedulePublishAttemptInTransaction(
     },
   });
 
+  // 重试/重新发布时清空旧线程指标的新鲜度检查点，让新说说发布成功后立即可被刷新任务领取；
+  // 旧快照内容保持不变，发布成功前的 tid/状态不匹配会让读取侧忽略它。
+  await tx.qZonePostMetric.updateMany({
+    where: { publishAttemptId: attempt.id },
+    data: { checkedAt: null },
+  });
+
   return { attempt, nextRunAt };
 }
 

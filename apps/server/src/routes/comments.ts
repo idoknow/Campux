@@ -60,6 +60,21 @@ function nativeAuthorName(author: { displayName?: string | null; qqUin?: bigint 
   return name || `用户${author.qqUin ?? ""}`;
 }
 
+async function loadThreadMetric(tenantId: string, thread: CommentThread) {
+  if (!thread.attemptId) {
+    return null;
+  }
+  const metric = await prisma.qZonePostMetric.findFirst({
+    where: { tenantId, publishAttemptId: thread.attemptId },
+    select: { qzoneTid: true, comments: true, checkedAt: true },
+  });
+  // 发布记录重新发布成功后会拿到新的 qzoneTid；旧指标属于旧说说，不能继续展示旧评论区或允许回复旧评论。
+  if (!metric || metric.qzoneTid !== thread.qzoneTid) {
+    return null;
+  }
+  return metric;
+}
+
 /** 网页评论区：线程合并查询 + 发表评论（支持回复原生评论与 QZone 原生评论）。 */
 export function registerCommentRoutes(app: FastifyInstance, queue: RuntimeQueue) {
   const rateLimiter = createCommentRateLimiter();
@@ -103,12 +118,7 @@ export function registerCommentRoutes(app: FastifyInstance, queue: RuntimeQueue)
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     });
 
-    const metric = thread.attemptId
-      ? await prisma.qZonePostMetric.findFirst({
-          where: { tenantId, publishAttemptId: thread.attemptId },
-          select: { comments: true, checkedAt: true },
-        })
-      : null;
+    const metric = await loadThreadMetric(tenantId, thread);
 
     const { items, deletedItems } = mergeCommentTimeline({
       nativeComments: nativeComments as unknown as RawNativeComment[],
@@ -173,12 +183,7 @@ export function registerCommentRoutes(app: FastifyInstance, queue: RuntimeQueue)
       return reply.code(429).send({ message: "评论太频繁，请稍后再试" });
     }
 
-    const metric = thread.attemptId
-      ? await prisma.qZonePostMetric.findFirst({
-          where: { tenantId, publishAttemptId: thread.attemptId },
-          select: { comments: true, checkedAt: true },
-        })
-      : null;
+    const metric = await loadThreadMetric(tenantId, thread);
 
     let parentComment: {
       id: string;

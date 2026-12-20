@@ -6,9 +6,21 @@ import { serializeAssignedPostTags } from "../lib/post-tags";
 import type { SerializedAssignedPostTag } from "../lib/post-tags";
 import { prisma } from "../lib/prisma";
 import type { BatchFeedInput, PublishedFeedItem, SingleFeedInput } from "../lib/published-feed";
-import { buildPublishedFeed } from "../lib/published-feed";
+import { buildPublishedFeed, withAttemptFallbackMetrics } from "../lib/published-feed";
 
 const tz = "Asia/Shanghai";
+
+// 中国大陆 1986–1991 年间实行过夏令时（+9h），其余年份固定 +8h：窗口两端各放宽 1 小时
+// 兼顾历史夏令时年份，精确日期仍由 matchesLocalDate 过滤，多取的行不会进入结果。
+const shanghaiUtcOffsetMs = 8 * 60 * 60 * 1000;
+const localDayWindowPaddingMs = 60 * 60 * 1000;
+
+function buildLocalDayWindows(years: number[], month: number, day: number): Array<{ start: Date; end: Date }> {
+  return years.map((year) => ({
+    start: new Date(Date.UTC(year, month - 1, day) - shanghaiUtcOffsetMs - localDayWindowPaddingMs),
+    end: new Date(Date.UTC(year, month - 1, day + 1) - shanghaiUtcOffsetMs + localDayWindowPaddingMs),
+  }));
+}
 
 function localDateParts(date: Date): { year: number; month: number; day: number } {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -104,6 +116,7 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
         publishAttempt: {
           select: {
             id: true,
+            status: true,
             publishTarget: {
               select: {
                 displayName: true,
@@ -121,16 +134,37 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
       orderBy: { createdAt: "asc" },
     } as const;
 
-    const windowStart = new Date(Date.UTC(years[years.length - 1] ?? nowParts.year, target.month - 1, target.day));
-    const windowEnd = new Date(Date.UTC(nowParts.year + 1, target.month - 1, target.day));
+    // Asia/Shanghai 自 1991 年起无夏令时，本地日固定比 UTC 快 8 小时；为每个保留年份
+    // 构造目标本地日的 UTC 区间，把过滤下推到 where 层：否则会把 40 年内所有已发布稿件
+    // 都读进内存再逐条 matchesLocalDate。精确日期仍由 matchesLocalDate 过滤。
+    const localDayWindows = buildLocalDayWindows(years, target.month, target.day);
     const singles = await prisma.post.findMany({
       where: {
         tenantId,
         status: "published",
         batchItem: { is: null },
-        updatedAt: { gte: windowStart, lt: windowEnd },
+        OR: localDayWindows.map((window) => ({ updatedAt: { gte: window.start, lt: window.end } })),
       },
-      include: { author: authorSelect, tagAssignments: tagInclude, qzonePostMetrics: metricInclude },
+      include: {
+        author: authorSelect,
+        tagAssignments: tagInclude,
+        qzonePostMetrics: metricInclude,
+        publishAttempts: {
+          select: {
+            id: true,
+            status: true,
+            qzoneTid: true,
+            publishTarget: {
+              select: {
+                type: true,
+                enabled: true,
+                displayName: true,
+                botAccount: { select: { displayName: true, qqUin: true } },
+              },
+            },
+          },
+        },
+      },
       orderBy: { updatedAt: "desc" },
     });
 
@@ -138,17 +172,26 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
       where: {
         tenantId,
         status: "published",
-        flushedAt: {
-          gte: new Date(Date.UTC(target.year, target.month - 1, target.day)),
-          lt: new Date(Date.UTC(target.year + 1, target.month - 1, target.day)),
-        },
+        OR: localDayWindows.map((window) => ({ flushedAt: { gte: window.start, lt: window.end } })),
       },
       include: {
         items: {
           orderBy: { position: "asc" },
           include: { post: { include: { author: authorSelect, tagAssignments: tagInclude } } },
         },
-        attempts: { include: { qzonePostMetrics: metricInclude } },
+        attempts: {
+          include: {
+            qzonePostMetrics: metricInclude,
+            publishTarget: {
+              select: {
+                type: true,
+                enabled: true,
+                displayName: true,
+                botAccount: { select: { displayName: true, qqUin: true } },
+              },
+            },
+          },
+        },
       },
       orderBy: { flushedAt: "desc" },
     });
@@ -182,7 +225,8 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
             tags: serializeAssignedPostTags(post.tagAssignments),
           },
           publishedAt: post.updatedAt,
-          metrics: post.qzonePostMetrics,
+          metrics: withAttemptFallbackMetrics(post.qzonePostMetrics, post.publishAttempts),
+          hasQZoneAttempt: post.publishAttempts.some((attempt) => attempt.publishTarget.type === "qzone" && attempt.publishTarget.enabled),
         });
       }
       if (list.length > 0) singlesPerYear.set(year, list);
@@ -215,7 +259,11 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
               : null,
             tags: serializeAssignedPostTags(post.tagAssignments),
           })),
-          metrics: batch.attempts.flatMap((attempt: { qzonePostMetrics: typeof batch.attempts[number]["qzonePostMetrics"] }) => attempt.qzonePostMetrics),
+          metrics: withAttemptFallbackMetrics(
+            batch.attempts.flatMap((attempt: { qzonePostMetrics: typeof batch.attempts[number]["qzonePostMetrics"] }) => attempt.qzonePostMetrics),
+            batch.attempts,
+          ),
+          hasQZoneAttempt: batch.attempts.some((attempt) => attempt.publishTarget.type === "qzone" && attempt.publishTarget.enabled),
         });
       }
       if (postsForYear.length > 0) batchesPerYear.set(year, postsForYear);

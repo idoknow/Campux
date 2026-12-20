@@ -11,7 +11,7 @@ import { renderPostCard } from "@campux/render";
 import { getSessionContext, hasTenantRole, requireReadyTenant, requireTenantContext } from "../lib/auth";
 import { assertTenantLogoUpload } from "../lib/tenant-logo-upload";
 import { toPostListItem } from "../lib/posts";
-import { buildPublishedFeed, filterPublishedFeedByTag, type BatchFeedInput, type RawFeedPost, type SingleFeedInput } from "../lib/published-feed";
+import { buildPublishedFeed, filterPublishedFeedByTag, withAttemptFallbackMetrics, type BatchFeedInput, type RawFeedPost, type SingleFeedInput } from "../lib/published-feed";
 import { serializeAssignedPostTags } from "../lib/post-tags";
 import { parsePostDisplayIdFilter } from "../lib/post-display-id-filter";
 import { prisma } from "../lib/prisma";
@@ -1567,6 +1567,7 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
         publishAttempt: {
           select: {
             id: true,
+            status: true,
             publishTarget: {
               select: {
                 displayName: true,
@@ -1624,8 +1625,23 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
           qzonePostMetrics: metricInclude,
           publishAttempts: {
             select: {
+              id: true,
+              status: true,
               qzoneTid: true,
               externalId: true,
+              publishTarget: {
+                select: {
+                  type: true,
+                  enabled: true,
+                  displayName: true,
+                  botAccount: {
+                    select: {
+                      displayName: true,
+                      qqUin: true,
+                    },
+                  },
+                },
+              },
             },
           },
         },
@@ -1654,7 +1670,22 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
             },
           },
           attempts: {
-            include: { qzonePostMetrics: metricInclude },
+            include: {
+              qzonePostMetrics: metricInclude,
+              publishTarget: {
+                select: {
+                  type: true,
+                  enabled: true,
+                  displayName: true,
+                  botAccount: {
+                    select: {
+                      displayName: true,
+                      qqUin: true,
+                    },
+                  },
+                },
+              },
+            },
           },
         },
         orderBy: { flushedAt: "desc" },
@@ -1693,19 +1724,24 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
     const singles: SingleFeedInput[] = singlePosts.map((post) => ({
       post: toRawPost(post),
       publishedAt: post.updatedAt,
-      metrics: post.qzonePostMetrics,
+      metrics: withAttemptFallbackMetrics(post.qzonePostMetrics, post.publishAttempts),
       manualPublishUrl: post.manualPublishUrl ?? null,
       manualPublishedAt: post.manualPublishedAt,
       hasPublishRecord: post.publishAttempts.some((attempt) => Boolean(attempt.qzoneTid || attempt.externalId)),
+      hasQZoneAttempt: post.publishAttempts.some((attempt) => attempt.publishTarget.type === "qzone" && attempt.publishTarget.enabled),
     }));
 
     const batchInputs: BatchFeedInput[] = batches.map((batch) => {
-      const metrics = batch.attempts.flatMap((attempt) => attempt.qzonePostMetrics);
+      const metrics = withAttemptFallbackMetrics(
+        batch.attempts.flatMap((attempt) => attempt.qzonePostMetrics),
+        batch.attempts,
+      );
       return {
         batchId: batch.id,
         publishedAt: batch.flushedAt ?? batch.updatedAt,
         posts: batch.items.map((item) => toRawPost(item.post)),
         metrics,
+        hasQZoneAttempt: batch.attempts.some((attempt) => attempt.publishTarget.type === "qzone" && attempt.publishTarget.enabled),
       };
     });
 

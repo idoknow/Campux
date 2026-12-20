@@ -93,7 +93,9 @@ export type ResolveThreadForRequestResult =
 /**
  * DB 查询 + 纯函数解析。线程分区规则见设计文档 4.1 / 4.4：
  * - 传 attemptId：必须是同稿件或同批次、succeeded、有 qzoneTid 的启用 QZone 目标；
- * - 不传 attemptId：存在 QZone 成功发布记录时要求必须指定墙号；否则为纯站内线程。
+ * - 不传 attemptId：存在启用的 QZone 发布尝试（含失败/重试中/跳过）时要求必须指定墙号；
+ *   批量稿件只看批次自身的发布尝试，未入批稿件只看稿件自身的发布尝试；
+ *   禁用目标不参与；仅完全没有对应启用 QZone 发布尝试的稿件才允许纯站内线程。
  */
 export async function resolveCommentThreadForRequest(params: {
   tenantId: string;
@@ -187,10 +189,8 @@ export async function resolveCommentThreadForRequest(params: {
   const existingAttempt = await prisma.publishAttempt.findFirst({
     where: {
       tenantId,
-      status: "succeeded",
-      qzoneTid: { not: null },
       publishTarget: { type: "qzone", enabled: true },
-      OR: scopeOr,
+      ...(batchId ? { batchId } : { postId: post.id }),
     },
     select: { id: true },
   });

@@ -1,7 +1,7 @@
 import type { FastifyBaseLogger } from "fastify";
 import { getQZoneEmotionComments, getQZoneEmotionMetrics, QZoneEmotionMetricsError } from "@campux/integrations";
 import type { QZoneComment } from "@campux/integrations";
-import { Prisma, JsonNull } from "@campux/db";
+import { Prisma, JsonNull, supportsAdvisoryLock } from "@campux/db";
 import { qzoneCookieDomain } from "../lib/bot-workflows";
 import { prisma } from "../lib/prisma";
 import { decryptJson } from "../lib/secret-json";
@@ -222,13 +222,15 @@ async function handleQZonePostMetricRefresh(
   // 同一 attempt 的定时刷新/多次强刷可能并发，若不加锁，较慢的响应会用旧数据覆盖新快照。
   // 强刷的 claim 窗口缩短为 forceRefreshLockMs，只用于串行化在途请求。
   const forceRefresh = job.payload.force === true;
+  // 认领时刻作为乐观锁基线：刷新成功/失败的最终写入只在 checkedAt 仍是该值时生效。
+  const claimedAt = new Date(now);
   const claim = await runWithActiveTenantLease(
     prisma,
     attempt.tenantId,
     (transaction) => claimQZonePostMetricRefresh(
       attempt,
       qzoneTid,
-      new Date(now),
+      claimedAt,
       transaction,
       forceRefresh ? forceRefreshLockMs : refreshFreshnessMs,
     ),
@@ -293,9 +295,10 @@ async function handleQZonePostMetricRefresh(
     // 未再出现的已删评论原样保留在末尾，且不产生重复条目。
     const previousMetric = await transaction.qZonePostMetric.findUnique({
       where: { publishAttemptId: attempt.id },
-      select: { comments: true },
+      select: { comments: true, qzoneTid: true },
     });
-    const previousComments = Array.isArray(previousMetric?.comments)
+    // 仅同一 QZone 线程才继承已删除标记；重发后的新线程不得带入旧线程的删除留痕。
+    const previousComments = previousMetric?.qzoneTid === qzoneTid && Array.isArray(previousMetric.comments)
       ? (previousMetric.comments as Array<Record<string, unknown>>)
       : [];
     const previousDeletedById = new Map(
@@ -320,39 +323,18 @@ async function handleQZonePostMetricRefresh(
       return;
     }
 
-    await transaction.qZonePostMetric.upsert({
-      where: {
-        publishAttemptId: attempt.id,
-      },
-      create: {
-        tenantId: attempt.tenantId,
-        postId: attempt.postId,
-        publishAttemptId: attempt.id,
-        publishTargetId: attempt.publishTargetId,
-        botAccountId: attempt.publishTarget.botAccountId,
-        qzoneTid,
-        visitorCount: result.visitorCount,
-        likeCount: result.likeCount,
-        commentCount: result.commentCount,
-        forwardCount: result.forwardCount,
-        comments: commentsJson,
-        lastError: null,
-        lastVerbose: JsonNull,
-        checkedAt: new Date(result.verbose.checkedAt ?? new Date().toISOString()),
-      },
-      update: {
-        publishTargetId: attempt.publishTargetId,
-        botAccountId: attempt.publishTarget.botAccountId,
-        qzoneTid,
-        visitorCount: result.visitorCount,
-        likeCount: result.likeCount,
-        commentCount: result.commentCount,
-        forwardCount: result.forwardCount,
-        comments: commentsJson,
-        lastError: null,
-        lastVerbose: JsonNull,
-        checkedAt: new Date(result.verbose.checkedAt ?? new Date().toISOString()),
-      },
+    // 最终写入以认领时的 checkedAt 作为乐观锁（在同一条 UPDATE 的 where 里判断，不能先读后写）：
+    // 认领后若该 attempt 被重发，schedulePublishAttemptInTransaction 会把 checkedAt 重置为 null
+    // 让新线程立即可刷；此时在途旧线程刷新必须放弃写入，否则旧 qzoneTid 和新 checkedAt 会把
+    // 重置覆盖回去，令新线程的刷新被 55 分钟新鲜度窗口推迟。
+    const checkedAtValue = new Date(result.verbose.checkedAt ?? new Date().toISOString());
+    await writeRefreshedMetric(transaction, attempt, qzoneTid, claimedAt, {
+      visitorCount: result.visitorCount,
+      likeCount: result.likeCount,
+      commentCount: result.commentCount,
+      forwardCount: result.forwardCount,
+      comments: commentsJson,
+      checkedAt: checkedAtValue,
     });
     logger.info({ attemptId, qzoneTid, visitorCount: result.visitorCount, likeCount: result.likeCount, commentCount: result.commentCount }, "qzone post metric refreshed");
     });
@@ -367,6 +349,7 @@ async function handleQZonePostMetricRefresh(
       message,
       error instanceof QZoneEmotionMetricsError ? toInputJson(error.verbose) : undefined,
       transaction,
+      claimedAt,
     ));
     if (!failure.active) {
       return;
@@ -375,7 +358,98 @@ async function handleQZonePostMetricRefresh(
   }
 }
 
-async function claimQZonePostMetricRefresh(
+// 在认领/失败写入事务内锁定并校验 attempt 最新状态：重发事务会清空 attempt.qzoneTid 并重置指标
+// checkedAt，时序上「重发先于认领」时，仅看 checkedAt 的认领条件（null/过期）会被重置本身满足，
+// 旧线程刷新仍能认领走并把旧 tid 写回。谁先提交谁赢：
+// - 认领/失败写入先拿到行锁：重发等锁；提交后重置仍会把 checkedAt 置 null，最终写入被 checkedAt
+//   乐观锁（见刷新成功/失败写入处）拦下；
+// - 重发先提交：这里读到的 qzoneTid 已被清空/不一致，直接放弃。
+// SQLite 没有行锁：单写者保证事务串行，事务内读到的即最新状态，跳过 FOR UPDATE。
+async function lockAndValidateAttemptForRefresh(
+  client: Prisma.TransactionClient | typeof prisma,
+  attemptId: string,
+  qzoneTid: string,
+): Promise<boolean> {
+  let current: { qzoneTid: string | null; status: string } | null = null;
+  if (supportsAdvisoryLock) {
+    const locked = await client.$queryRaw<Array<{ qzoneTid: string | null; status: string }>>`
+      SELECT "qzoneTid", "status" FROM "PublishAttempt" WHERE "id" = ${attemptId} FOR UPDATE`;
+    current = locked[0] ?? null;
+  } else {
+    const row = await client.publishAttempt.findUnique({
+      where: { id: attemptId },
+      select: { qzoneTid: true, status: true },
+    });
+    current = row ? { qzoneTid: row.qzoneTid, status: row.status } : null;
+  }
+  return Boolean(current) && current!.status === "succeeded" && current!.qzoneTid === qzoneTid;
+}
+
+// 导出供并发时序单测直接驱动（成功写入与重发的串行化契约）。
+export async function writeRefreshedMetric(
+  client: Prisma.TransactionClient | typeof prisma,
+  attempt: {
+    id: string;
+    tenantId: string;
+    postId: string;
+    publishTargetId: string;
+    publishTarget: { botAccountId: string };
+  },
+  qzoneTid: string,
+  claimedAt: Date,
+  data: {
+    visitorCount: number | null;
+    likeCount: number | null;
+    commentCount: number | null;
+    forwardCount: number | null;
+    comments: Prisma.InputJsonValue;
+    checkedAt: Date;
+  },
+): Promise<boolean> {
+  const metricWrite = {
+    publishTargetId: attempt.publishTargetId,
+    botAccountId: attempt.publishTarget.botAccountId,
+    qzoneTid,
+    visitorCount: data.visitorCount,
+    likeCount: data.likeCount,
+    commentCount: data.commentCount,
+    forwardCount: data.forwardCount,
+    comments: data.comments,
+    lastError: null,
+    lastVerbose: JsonNull,
+  };
+  const claimedWrite = await client.qZonePostMetric.updateMany({
+    where: { publishAttemptId: attempt.id, checkedAt: claimedAt },
+    data: { ...metricWrite, checkedAt: data.checkedAt },
+  });
+  if (claimedWrite.count === 0) {
+    // 行已不存在（认领后又被清理）时按原语义重建；被重置/被并发认领覆盖时放弃写入。
+    const stillExisting = await client.qZonePostMetric.findUnique({
+      where: { publishAttemptId: attempt.id },
+      select: { id: true },
+    });
+    if (!stillExisting) {
+      // 行被清理且重发已完成重置时，不得重建旧线程的指标行：重建会带回旧 tid 和新 checkedAt，
+      // 再次推迟新线程刷新。重建前与重发串行化校验 attempt 最新状态。
+      if (!(await lockAndValidateAttemptForRefresh(client, attempt.id, qzoneTid))) {
+        return false;
+      }
+      await client.qZonePostMetric.create({
+        data: {
+          tenantId: attempt.tenantId,
+          postId: attempt.postId,
+          publishAttemptId: attempt.id,
+          ...metricWrite,
+          checkedAt: data.checkedAt,
+        },
+      });
+    }
+  }
+  return true;
+}
+
+// 导出供并发时序单测直接驱动（认领与重发的串行化契约）。
+export async function claimQZonePostMetricRefresh(
   attempt: {
     id: string;
     tenantId: string;
@@ -390,6 +464,9 @@ async function claimQZonePostMetricRefresh(
   staleWindowMs: number = refreshFreshnessMs,
 ) {
   const staleBefore = new Date(claimedAt.getTime() - staleWindowMs);
+  if (!(await lockAndValidateAttemptForRefresh(client, attempt.id, qzoneTid))) {
+    return false;
+  }
   const existing = attempt.qzonePostMetrics[0] ?? null;
   if (existing) {
     const claimed = await client.qZonePostMetric.updateMany({
@@ -426,7 +503,8 @@ async function claimQZonePostMetricRefresh(
   }
 }
 
-async function upsertMetricFailure(
+// 导出供并发时序单测直接驱动（失败写入与重发的串行化契约）。
+export async function upsertMetricFailure(
   attempt: {
     id: string;
     tenantId: string;
@@ -438,7 +516,38 @@ async function upsertMetricFailure(
   lastError: string,
   verbose?: Prisma.InputJsonValue,
   client: Prisma.TransactionClient | typeof prisma = prisma,
+  claimedAt?: Date,
 ) {
+  // 与重发串行化（无登录态路径没有认领基线，必须在写入前校验 attempt 最新状态，
+  // 否则重发重置 checkedAt 后这里的失败写入会把 checkedAt 覆盖回去，推迟新线程刷新）。
+  if (!(await lockAndValidateAttemptForRefresh(client, attempt.id, qzoneTid))) {
+    return;
+  }
+  const existingMetric = await client.qZonePostMetric.findUnique({
+    where: { publishAttemptId: attempt.id },
+    select: { qzoneTid: true },
+  });
+  // 重新发布后 refresh 失败时保留旧线程的快照（旧 tid 仍与当前 attempt 不一致，读取侧会把它过滤掉），
+  // 不能把旧线程的计数/评论改挂到新 tid 上，也不在失败时抹掉旧线程的删除留痕。
+  if (existingMetric && existingMetric.qzoneTid !== qzoneTid) {
+    return;
+  }
+  // 认领后的失败写入同样以认领时的 checkedAt 作为乐观锁：认领与失败写入之间若发生重发重置，
+  // 放弃写入，否则 checkedAt/lastError 同样会把重置覆盖回去，推迟新线程刷新的认领。
+  if (existingMetric && claimedAt) {
+    await client.qZonePostMetric.updateMany({
+      where: { publishAttemptId: attempt.id, checkedAt: claimedAt },
+      data: {
+        publishTargetId: attempt.publishTargetId,
+        botAccountId: attempt.publishTarget.botAccountId,
+        qzoneTid,
+        lastError,
+        lastVerbose: verbose ?? JsonNull,
+        checkedAt: new Date(),
+      },
+    });
+    return;
+  }
   await client.qZonePostMetric.upsert({
     where: {
       publishAttemptId: attempt.id,
