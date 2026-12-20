@@ -10,6 +10,18 @@ import { buildPublishedFeed, withAttemptFallbackMetrics } from "../lib/published
 
 const tz = "Asia/Shanghai";
 
+// 中国大陆 1986–1991 年间实行过夏令时（+9h），其余年份固定 +8h：窗口两端各放宽 1 小时
+// 兼顾历史夏令时年份，精确日期仍由 matchesLocalDate 过滤，多取的行不会进入结果。
+const shanghaiUtcOffsetMs = 8 * 60 * 60 * 1000;
+const localDayWindowPaddingMs = 60 * 60 * 1000;
+
+function buildLocalDayWindows(years: number[], month: number, day: number): Array<{ start: Date; end: Date }> {
+  return years.map((year) => ({
+    start: new Date(Date.UTC(year, month - 1, day) - shanghaiUtcOffsetMs - localDayWindowPaddingMs),
+    end: new Date(Date.UTC(year, month - 1, day + 1) - shanghaiUtcOffsetMs + localDayWindowPaddingMs),
+  }));
+}
+
 function localDateParts(date: Date): { year: number; month: number; day: number } {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: tz,
@@ -122,15 +134,16 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
       orderBy: { createdAt: "asc" },
     } as const;
 
-    // 窗口按 UTC 日期前后各放宽一天，覆盖 Asia/Shanghai 本地日的边界；精确日期由 matchesLocalDate 过滤。
-    const windowStart = new Date(Date.UTC(years[years.length - 1] ?? nowParts.year, target.month - 1, target.day - 1));
-    const windowEnd = new Date(Date.UTC(nowParts.year + 1, target.month - 1, target.day + 1));
+    // Asia/Shanghai 自 1991 年起无夏令时，本地日固定比 UTC 快 8 小时；为每个保留年份
+    // 构造目标本地日的 UTC 区间，把过滤下推到 where 层：否则会把 40 年内所有已发布稿件
+    // 都读进内存再逐条 matchesLocalDate。精确日期仍由 matchesLocalDate 过滤。
+    const localDayWindows = buildLocalDayWindows(years, target.month, target.day);
     const singles = await prisma.post.findMany({
       where: {
         tenantId,
         status: "published",
         batchItem: { is: null },
-        updatedAt: { gte: windowStart, lt: windowEnd },
+        OR: localDayWindows.map((window) => ({ updatedAt: { gte: window.start, lt: window.end } })),
       },
       include: {
         author: authorSelect,
@@ -159,10 +172,7 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
       where: {
         tenantId,
         status: "published",
-        flushedAt: {
-          gte: windowStart,
-          lt: windowEnd,
-        },
+        OR: localDayWindows.map((window) => ({ flushedAt: { gte: window.start, lt: window.end } })),
       },
       include: {
         items: {
