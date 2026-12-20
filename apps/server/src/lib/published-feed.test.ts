@@ -171,6 +171,44 @@ describe("buildPublishedFeed", () => {
     expect(items.find((item) => item.key === "manual")?.hasPublishRecord).toBe(false);
   });
 
+  test("single/batch 透传 hasQZoneAttempt，区分 QZone 目标被隐藏与纯站内稿件", () => {
+    const items = buildPublishedFeed({
+      singles: [
+        {
+          post: makePost({ id: "qzone", displayId: 71 }),
+          publishedAt: new Date("2026-06-08T05:00:00Z"),
+          metrics: [],
+          hasQZoneAttempt: true,
+        },
+        {
+          post: makePost({ id: "site", displayId: 72 }),
+          publishedAt: new Date("2026-06-08T04:00:00Z"),
+          metrics: [],
+        },
+      ],
+      batches: [
+        {
+          batchId: "batch-qzone",
+          publishedAt: new Date("2026-06-08T03:00:00Z"),
+          posts: [makePost({ id: "p-batch", displayId: 73 })],
+          metrics: [],
+          hasQZoneAttempt: true,
+        },
+        {
+          batchId: "batch-site",
+          publishedAt: new Date("2026-06-08T02:00:00Z"),
+          posts: [makePost({ id: "p-batch-site", displayId: 74 })],
+          metrics: [],
+        },
+      ],
+      viewerIsReviewer: false,
+    });
+    expect(items.find((item) => item.key === "qzone")?.hasQZoneAttempt).toBe(true);
+    expect(items.find((item) => item.key === "site")?.hasQZoneAttempt).toBe(false);
+    expect(items.find((item) => item.key === "batch-qzone")?.hasQZoneAttempt).toBe(true);
+    expect(items.find((item) => item.key === "batch-site")?.hasQZoneAttempt).toBe(false);
+  });
+
   test("withAttemptFallbackMetrics：成功的多墙号发布记录缺少指标时补齐评论区目标", () => {
     const attempts = [
       {
@@ -266,6 +304,53 @@ describe("buildPublishedFeed", () => {
     expect(metrics.map((item) => item.publishAttempt?.id)).toEqual(["attempt-a", "attempt-b"]);
     expect(metrics[1]!.publishAttempt?.publishTarget?.displayName).toBe("墙B");
     expect(metrics[1]!.publishAttempt?.publishTarget?.botAccount?.qqUin).toBe(BigInt(20002));
+  });
+
+  test("withAttemptFallbackMetrics：已禁用或非 QZone 目标的残留指标不展示评论区", () => {
+    const metric = makeMetric({
+      qzoneTid: "tid-a",
+      publishAttempt: {
+        id: "attempt-a",
+        publishTarget: { displayName: "墙A", botAccount: { displayName: "墙号A", qqUin: BigInt(20001) } },
+      },
+    });
+    const metrics = withAttemptFallbackMetrics([
+      metric,
+      makeMetric({
+        qzoneTid: "tid-disabled",
+        publishAttempt: {
+          id: "attempt-disabled",
+          publishTarget: { displayName: "禁用墙", botAccount: { displayName: "墙号D", qqUin: BigInt(20003) } },
+        },
+      }),
+      makeMetric({
+        qzoneTid: "tid-other",
+        publishAttempt: {
+          id: "attempt-other",
+          publishTarget: { displayName: "其他目标", botAccount: { displayName: "墙号O", qqUin: BigInt(20004) } },
+        },
+      }),
+    ], [
+      {
+        id: "attempt-a",
+        status: "succeeded",
+        qzoneTid: "tid-a",
+        publishTarget: { type: "qzone", enabled: true, displayName: "墙A", botAccount: { displayName: "墙号A", qqUin: BigInt(20001) } },
+      },
+      {
+        id: "attempt-disabled",
+        status: "succeeded",
+        qzoneTid: "tid-disabled",
+        publishTarget: { type: "qzone", enabled: false, displayName: "禁用墙", botAccount: { displayName: "墙号D", qqUin: BigInt(20003) } },
+      },
+      {
+        id: "attempt-other",
+        status: "succeeded",
+        qzoneTid: "tid-other",
+        publishTarget: { type: "weibo", enabled: true, displayName: "其他目标", botAccount: { displayName: "墙号O", qqUin: BigInt(20004) } },
+      },
+    ]);
+    expect(metrics.map((item) => item.publishAttempt?.id)).toEqual(["attempt-a"]);
   });
 
   test("withAttemptFallbackMetrics：某墙号发布失败期间隐藏其评论区（含残留指标），发布成功后恢复", () => {

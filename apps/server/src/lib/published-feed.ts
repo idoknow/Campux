@@ -69,6 +69,8 @@ export type PublishedFeedItem = {
   manualPublishedAt?: string | null;
   /** 是否存在可自动撤回的 QZone 发布记录（发布尝试带 qzoneTid / externalId）；false 表示需手动删除说说后确认。 */
   hasPublishRecord?: boolean;
+  /** 是否存在指向 QZone 的发布尝试（不限成功/失败/重试/禁用）；为 true 时不再渲染无 attemptId 的站内评论区。 */
+  hasQZoneAttempt?: boolean;
 };
 
 /**
@@ -116,6 +118,8 @@ export type SingleFeedInput = {
   manualPublishedAt?: Date | null;
   /** 是否存在可自动撤回的 QZone 发布记录（发布尝试带 qzoneTid / externalId）。 */
   hasPublishRecord?: boolean;
+  /** 是否存在指向 QZone 的发布尝试（不限状态与启用状态）。 */
+  hasQZoneAttempt?: boolean;
 };
 
 export type BatchFeedInput = {
@@ -123,6 +127,8 @@ export type BatchFeedInput = {
   publishedAt: Date | null;
   posts: RawFeedPost[]; // 已按 position 升序
   metrics: PostQZoneMetric[];
+  /** 是否存在指向 QZone 的发布尝试（不限状态与启用状态）。 */
+  hasQZoneAttempt?: boolean;
 };
 
 export function buildPublishedFeed(input: {
@@ -145,6 +151,7 @@ export function buildPublishedFeed(input: {
       manualPublishUrl: single.manualPublishUrl ?? null,
       manualPublishedAt: single.manualPublishedAt?.toISOString() ?? null,
       hasPublishRecord: single.hasPublishRecord ?? false,
+      hasQZoneAttempt: single.hasQZoneAttempt ?? false,
     };
   });
 
@@ -158,6 +165,7 @@ export function buildPublishedFeed(input: {
       publishedAt: publishedAt.toISOString(),
       posts: batch.posts.map((post) => toFeedPost(post, viewerIsReviewer, viewerUserId)),
       qzoneStats: toQZonePostStats(batch.metrics, { keepDeletedComments: viewerIsReviewer }),
+      hasQZoneAttempt: batch.hasQZoneAttempt ?? false,
     };
   });
 
@@ -186,9 +194,9 @@ export type QZoneAttemptFallbackSource = {
 /**
  * 指标快照由独立的刷新任务异步生成（刚发布、刷新任务排队中或被跳过时都可能还没有）。
  * 评论线程挂在发布记录上而不是指标上：
- * - 只保留发布记录当前仍为 succeeded 的指标，避免某墙号发布失败/重试期间仍展示它残留的评论区；
+ * - 只保留发布记录当前仍为 succeeded 且目标仍为启用 QZone 的指标，避免某墙号发布失败/重试/禁用期间仍展示它残留的评论区；
  * - 为缺少指标的已成功 QZone 发布记录补齐占位目标，让多墙号卡片始终按墙号/发布记录展示评论区，
- *   而不是退化成无 attemptId 的站内评论区（服务端会因稿件存在成功的 QZone 发布记录而返回“请指定要评论的墙号”）。
+ *   而不是退化成无 attemptId 的站内评论区（服务端会因稿件存在 QZone 发布尝试而返回“请指定要评论的墙号”）。
  */
 export function withAttemptFallbackMetrics(
   metrics: PostQZoneMetric[],
@@ -200,6 +208,9 @@ export function withAttemptFallbackMetrics(
     const attempt = attemptId ? attemptById.get(attemptId) : undefined;
     const status = attempt?.status ?? metric.publishAttempt?.status;
     if (status !== undefined && status !== "succeeded") {
+      return false;
+    }
+    if (attempt && (attempt.publishTarget?.type !== "qzone" || attempt.publishTarget?.enabled !== true)) {
       return false;
     }
     // 发布记录重新发布成功后会拿到新的 qzoneTid；旧指标属于旧说说，不能继续展示旧评论区。

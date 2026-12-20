@@ -43,10 +43,24 @@ const prismaMock: any = {
   },
   publishAttempt: {
     findFirst: async (args: any) => {
-      if (args.where.id) {
-        return state.attempts.find((attempt) => attempt.id === args.where.id) ?? null;
-      }
-      return state.attempts[0] ?? null;
+      const matches = (attempt: any) => {
+        if (args.where.id && attempt.id !== args.where.id) return false;
+        if (args.where.status && attempt.status !== args.where.status) return false;
+        if (args.where.qzoneTid?.not === null && !attempt.qzoneTid) return false;
+        if (args.where.publishTarget?.type && attempt.publishTarget?.type !== args.where.publishTarget.type) return false;
+        if (args.where.publishTarget?.enabled === true && attempt.publishTarget?.enabled !== true) return false;
+        if (
+          Array.isArray(args.where.OR)
+          && !args.where.OR.some((clause: any) =>
+            (clause.postId && attempt.postId === clause.postId)
+            || (clause.batchId && attempt.batchId === clause.batchId),
+          )
+        ) {
+          return false;
+        }
+        return true;
+      };
+      return state.attempts.find(matches) ?? null;
     },
   },
   postComment: {
@@ -122,8 +136,9 @@ function setAttempt(overrides: Record<string, unknown> = {}) {
     id: attemptId,
     postId,
     batchId: null,
+    status: "succeeded",
     qzoneTid: "tid-1",
-    publishTarget: { displayName: "一墙" },
+    publishTarget: { displayName: "一墙", type: "qzone", enabled: true },
     ...overrides,
   }];
 }
@@ -183,6 +198,24 @@ describe("GET /api/posts/:postId/comments", () => {
     expect(response.statusCode).toBe(403);
   });
 
+  test("requires attemptId instead of falling back to site thread when QZone attempt is retrying", async () => {
+    setAutoPost();
+    setAttempt({ status: "queued", qzoneTid: null });
+    const getResponse = await app.inject({
+      method: "GET",
+      url: `/api/posts/${postId}/comments`,
+    });
+    expect(getResponse.statusCode).toBe(400);
+    expect(getResponse.json().message).toBe("请指定要评论的墙号");
+    const postResponse = await app.inject({
+      method: "POST",
+      url: `/api/posts/${postId}/comments`,
+      payload: { content: "重试期间评论" },
+    });
+    expect(postResponse.statusCode).toBe(400);
+    expect(state.lastCreateData).toBeNull();
+  });
+
   test("requires attemptId when post has a succeeded QZone attempt", async () => {
     setAutoPost();
     setAttempt();
@@ -205,6 +238,7 @@ describe("GET /api/posts/:postId/comments", () => {
     setAutoPost();
     setAttempt();
     state.metric = {
+      qzoneTid: "tid-1",
       checkedAt: new Date("2026-12-19T11:00:00.000Z"),
       comments: [
         { id: "q-1", uin: "999", name: "空间人", content: "空间评论", images: [], createdAt: "2026-12-19T09:00:00.000Z", replies: [] },
@@ -271,6 +305,27 @@ describe("GET /api/posts/:postId/comments", () => {
       error: null,
       viaAt: true,
     });
+  });
+
+  test("ignores stored metric whose qzoneTid no longer matches the attempt after republish", async () => {
+    setAutoPost();
+    setAttempt({ qzoneTid: "tid-new" });
+    state.metric = {
+      qzoneTid: "tid-old",
+      checkedAt: new Date("2026-12-19T11:00:00.000Z"),
+      comments: [
+        { id: "q-old", uin: "999", name: "空间人", content: "旧说说评论", images: [], createdAt: "2026-12-19T09:00:00.000Z", replies: [] },
+      ],
+    };
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/posts/${postId}/comments?attemptId=${attemptId}`,
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body.thread.qzoneTid).toBe("tid-new");
+    expect(body.thread.qzoneCommentsCheckedAt).toBeNull();
+    expect(body.items).toEqual([]);
   });
 
   test("returns deleted items for reviewers and allows site thread without attemptId", async () => {
@@ -496,6 +551,7 @@ describe("POST /api/posts/:postId/comments", () => {
     setAutoPost();
     setAttempt();
     state.metric = {
+      qzoneTid: "tid-1",
       checkedAt: null,
       comments: [
         { id: "q-native", uin: "999", name: "空间人", content: "空间原生评论", images: [], createdAt: null, replies: [] },
@@ -511,6 +567,26 @@ describe("POST /api/posts/:postId/comments", () => {
     expect(state.lastCreateData.replyToQzoneCommentId).toBe("q-native");
     expect(state.enqueueCalls).toHaveLength(0);
     expect(response.json().comment.replyToName).toBe("空间人");
+  });
+
+  test("rejects replying to QZone comments from a stale metric snapshot after republish", async () => {
+    setAutoPost();
+    setAttempt({ qzoneTid: "tid-new" });
+    state.metric = {
+      qzoneTid: "tid-old",
+      checkedAt: null,
+      comments: [
+        { id: "q-old", uin: "999", name: "空间人", content: "旧说说评论", images: [], createdAt: null, replies: [] },
+      ],
+    };
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/posts/${postId}/comments`,
+      payload: { content: "网页回复旧评论", attemptId, replyToQzoneCommentId: "q-old" },
+    });
+    expect(response.statusCode).toBe(404);
+    expect(response.json().message).toBe("回复的空间评论不存在或不可见");
+    expect(state.lastCreateData).toBeNull();
   });
 
   test("validates content, reply target exclusivity and cross-thread parent", async () => {

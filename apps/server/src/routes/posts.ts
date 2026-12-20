@@ -1728,6 +1728,7 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
       manualPublishUrl: post.manualPublishUrl ?? null,
       manualPublishedAt: post.manualPublishedAt,
       hasPublishRecord: post.publishAttempts.some((attempt) => Boolean(attempt.qzoneTid || attempt.externalId)),
+      hasQZoneAttempt: post.publishAttempts.some((attempt) => attempt.publishTarget.type === "qzone"),
     }));
 
     const batchInputs: BatchFeedInput[] = batches.map((batch) => {
@@ -1740,6 +1741,7 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
         publishedAt: batch.flushedAt ?? batch.updatedAt,
         posts: batch.items.map((item) => toRawPost(item.post)),
         metrics,
+        hasQZoneAttempt: batch.attempts.some((attempt) => attempt.publishTarget.type === "qzone"),
       };
     });
 

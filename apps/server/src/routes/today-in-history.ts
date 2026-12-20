@@ -215,6 +215,7 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
           },
           publishedAt: post.updatedAt,
           metrics: withAttemptFallbackMetrics(post.qzonePostMetrics, post.publishAttempts),
+          hasQZoneAttempt: post.publishAttempts.some((attempt) => attempt.publishTarget.type === "qzone"),
         });
       }
       if (list.length > 0) singlesPerYear.set(year, list);
@@ -251,6 +252,7 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
             batch.attempts.flatMap((attempt: { qzonePostMetrics: typeof batch.attempts[number]["qzonePostMetrics"] }) => attempt.qzonePostMetrics),
             batch.attempts,
           ),
+          hasQZoneAttempt: batch.attempts.some((attempt) => attempt.publishTarget.type === "qzone"),
         });
       }
       if (postsForYear.length > 0) batchesPerYear.set(year, postsForYear);
