@@ -25,7 +25,12 @@ const maxPreviewComments = 3;
 const previewContentMax = 18;
 
 type CommentDigestSender = {
-  sendPrivateMessageViaTenantBots(tenantId: string, userQqUin: string | bigint, message: string): Promise<boolean>;
+  sendPrivateMessageViaTenantBots(
+    tenantId: string,
+    userQqUin: string | bigint,
+    message: string,
+    excludeBotAccountId?: string,
+  ): Promise<boolean | "delivered" | "unknown" | "failed">;
 };
 
 type StoredComment = {
@@ -41,9 +46,9 @@ export function registerFollowedPostCommentScheduler({ caller, logger }: { calle
     if (!isBeijingPushHour(now)) {
       return;
     }
-    const pushed = await pushFollowedPostCommentDigests(caller, logger, now);
-    if (pushed > 0) {
-      logger.info({ count: pushed }, "followed post comment digest pushed");
+    const result = await pushFollowedPostCommentDigests(caller, logger, now);
+    if (result.pushed > 0 || result.uncertain > 0) {
+      logger.info({ pushed: result.pushed, uncertain: result.uncertain }, "followed post comment digest processed");
     }
   }
 
@@ -100,6 +105,7 @@ const followDigestInclude = {
 
 type FollowDigestRow = {
   id: string;
+  lastPushedAt: Date | null;
   lastPushedCommentCount: number;
   user: { qqUin: bigint };
   post: {
@@ -122,46 +128,164 @@ async function filterFollowerDigestsByNotifySwitch<T extends { post: { tenantId:
   return follows.filter((follow) => !disabledTenantIds.has(follow.post.tenantId));
 }
 
+type FollowDigestOutcome = "pushed" | "uncertain" | "none" | "failed";
+
+type FollowBaselineWrite = {
+  lastPushedAt: Date;
+  lastPushedCommentCount: number;
+  /** 进程内单调序号：评论数可下降，必须按基线写入顺序判断新旧。 */
+  sequence: number;
+  /** 读到该关注行与指标快照后的观测时间，仅在没有进程内序号记录时作为新旧兜底依据。 */
+  observedAt: Date;
+};
+
+/** 发送成功后基线写入失败的回调记录：与发送结果分离，下一次处理时先补齐基线避免重复发送同一批摘要。 */
+const pendingFollowBaselineWrites = new Map<string, FollowBaselineWrite>();
+let followBaselineSequence = 0;
+const latestPersistedFollowBaselineSequence = new Map<string, number>();
+
+export function isPendingFollowBaselineStale(
+  pending: { observedAt: Date; sequence: number },
+  follow: { lastPushedAt: Date | null },
+  latestPersistedSequence: number | undefined,
+) {
+  // 同一进程内按观测/决策顺序判断新旧：请求入口的 now 可能早于实际读到的新基线，
+  // 评论数也可能下降，因此都不能替代序号。
+  if (latestPersistedSequence !== undefined) {
+    return pending.sequence <= latestPersistedSequence;
+  }
+  if (follow.lastPushedAt && pending.observedAt.getTime() < follow.lastPushedAt.getTime()) {
+    return true;
+  }
+  return false;
+}
+
+async function persistFollowBaseline(followId: string, data: FollowBaselineWrite, logger: FastifyBaseLogger): Promise<boolean> {
+  try {
+    const latestSequence = latestPersistedFollowBaselineSequence.get(followId);
+    if (latestSequence !== undefined && data.sequence < latestSequence) {
+      logger.warn(
+        { followId, sequence: data.sequence, latestSequence },
+        "skipped stale follow digest baseline write",
+      );
+      const pending = pendingFollowBaselineWrites.get(followId);
+      if (pending && pending.sequence <= data.sequence) {
+        pendingFollowBaselineWrites.delete(followId);
+      }
+      return true;
+    }
+    await prisma.postFollow.update({
+      where: { id: followId },
+      data: {
+        lastPushedAt: data.lastPushedAt,
+        lastPushedCommentCount: data.lastPushedCommentCount,
+      },
+    });
+    if (latestSequence === undefined || data.sequence > latestSequence) {
+      latestPersistedFollowBaselineSequence.set(followId, data.sequence);
+    }
+    const pending = pendingFollowBaselineWrites.get(followId);
+    if (pending && pending.sequence <= data.sequence) {
+      pendingFollowBaselineWrites.delete(followId);
+    }
+    return true;
+  } catch (error) {
+    logger.warn({ error, followId }, "failed to persist follow digest baseline");
+    return false;
+  }
+}
+
 /**
- * Sends (or advances the marker for) a single follow's comment digest. Returns
- * true only when a message was actually delivered. Shared by the twice-daily
- * scheduler and the manual single-post push endpoint so both behave identically.
+ * Sends (or advances the marker for) a single follow's comment digest. Shared by
+ * the twice-daily scheduler and the manual single-post push endpoint so both
+ * behave identically. `uncertain` means the message may have reached the user
+ * (timeout/disconnect): the baseline still advances to avoid duplicate resends,
+ * but the send is not counted as a confirmed push.
  */
-async function processFollowDigest(follow: FollowDigestRow, caller: CommentDigestSender, logger: FastifyBaseLogger, now: Date): Promise<boolean> {
+async function processFollowDigest(follow: FollowDigestRow, caller: CommentDigestSender, logger: FastifyBaseLogger, now: Date): Promise<FollowDigestOutcome> {
   const metrics = follow.post.qzonePostMetrics;
   const totalCommentCount = metrics.reduce((sum, metric) => sum + (metric.commentCount ?? 0), 0);
-  const previous = follow.lastPushedCommentCount;
+  let previous = follow.lastPushedCommentCount;
+  const sequence = ++followBaselineSequence;
+  const observedAt = new Date();
+
+  // 上一次已发送但基线写入失败的记录：先尝试补写基线；补写仍失败时本轮不再发送，避免重复摘要。
+  // 若期间已有更新基线落库（重叠调用），丢弃过期 pending，避免覆盖更新基线造成重复通知。
+  const pendingBaseline = pendingFollowBaselineWrites.get(follow.id);
+  if (pendingBaseline) {
+    const latestPersistedSequence = latestPersistedFollowBaselineSequence.get(follow.id);
+    if (isPendingFollowBaselineStale(pendingBaseline, follow, latestPersistedSequence)) {
+      pendingFollowBaselineWrites.delete(follow.id);
+      logger.warn({ followId: follow.id, postId: follow.post.id }, "discarded stale pending follow digest baseline");
+    } else {
+      const flushed = await persistFollowBaseline(follow.id, pendingBaseline, logger);
+      if (!flushed) {
+        logger.warn({ followId: follow.id, postId: follow.post.id }, "pending follow digest baseline not persisted; skipping digest send");
+        return "none";
+      }
+      pendingFollowBaselineWrites.delete(follow.id);
+      previous = Math.max(previous, pendingBaseline.lastPushedCommentCount);
+    }
+  }
+
   const newCount = totalCommentCount - previous;
 
   // Nothing new since last push (or comments were deleted): just advance the
   // slot marker without messaging, so we don't recheck this follow until the
   // next slot.
   if (newCount <= 0) {
-    await prisma.postFollow.update({
-      where: { id: follow.id },
-      data: { lastPushedAt: now, lastPushedCommentCount: Math.max(totalCommentCount, 0) },
-    }).catch((error) => logger.warn({ error, followId: follow.id }, "failed to advance follow slot marker"));
-    return false;
+    await persistFollowBaseline(
+      follow.id,
+      { lastPushedAt: now, lastPushedCommentCount: Math.max(totalCommentCount, 0), sequence, observedAt },
+      logger,
+    );
+    return "none";
   }
 
   const previews = collectCommentPreviews(metrics.map((metric) => metric.comments));
   const message = buildDigestMessage(follow.post.displayId, totalCommentCount, newCount, previews);
 
+  let delivered: boolean | "delivered" | "unknown" | "failed";
   try {
-    const delivered = await caller.sendPrivateMessageViaTenantBots(follow.post.tenantId, follow.user.qqUin, message);
-    if (delivered) {
-      await prisma.postFollow.update({
-        where: { id: follow.id },
-        data: { lastPushedAt: now, lastPushedCommentCount: totalCommentCount },
-      });
-      return true;
-    }
-    logger.debug({ followId: follow.id, postId: follow.post.id }, "followed post comment digest not delivered, no online bot");
-    return false;
+    delivered = await caller.sendPrivateMessageViaTenantBots(follow.post.tenantId, follow.user.qqUin, message);
   } catch (error) {
     logger.warn({ error, followId: follow.id, postId: follow.post.id }, "followed post comment digest send failed");
-    return false;
+    return "failed";
   }
+
+  const isDelivered = delivered === true || delivered === "delivered";
+  const isUnknown = delivered === "unknown";
+  if (!isDelivered && !isUnknown) {
+    // 明确的发送前失败/拒绝：基线不推进，下一轮仍可重新发送。
+    logger.debug({ followId: follow.id, postId: follow.post.id }, "followed post comment digest not delivered, no online bot");
+    return "failed";
+  }
+
+  const baseline: FollowBaselineWrite = { lastPushedAt: now, lastPushedCommentCount: totalCommentCount, sequence, observedAt };
+  const persisted = await persistFollowBaseline(follow.id, baseline, logger);
+  if (!persisted) {
+    const latestPersistedSequence = latestPersistedFollowBaselineSequence.get(follow.id);
+    if (isPendingFollowBaselineStale(baseline, follow, latestPersistedSequence)) {
+      logger.warn(
+        { followId: follow.id, postId: follow.post.id, delivery: isUnknown ? "unknown" : "delivered" },
+        "discarded stale follow digest baseline write failure after newer baseline persisted",
+      );
+    } else {
+      const existingPending = pendingFollowBaselineWrites.get(follow.id);
+      if (!existingPending || baseline.sequence > existingPending.sequence) {
+        pendingFollowBaselineWrites.set(follow.id, baseline);
+      }
+      logger.warn(
+        { followId: follow.id, postId: follow.post.id, delivery: isUnknown ? "unknown" : "delivered" },
+        "followed post comment digest baseline write failed; delivery outcome preserved for later retry",
+      );
+    }
+  }
+  if (isUnknown) {
+    logger.warn({ followId: follow.id, postId: follow.post.id }, "followed post comment digest delivery uncertain; baseline advanced");
+    return "uncertain";
+  }
+  return "pushed";
 }
 
 export async function pushFollowedPostCommentDigests(caller: CommentDigestSender, logger: FastifyBaseLogger, now: Date = new Date()) {
@@ -178,18 +302,22 @@ export async function pushFollowedPostCommentDigests(caller: CommentDigestSender
   }));
 
   let pushed = 0;
+  let uncertain = 0;
   let spacingIndex = 0;
   for (const follow of follows) {
     if (spacingIndex > 0) {
       await delay(perUserSpacingMs);
     }
     spacingIndex += 1;
-    if (await processFollowDigest(follow, caller, logger, now)) {
+    const outcome = await processFollowDigest(follow, caller, logger, now);
+    if (outcome === "pushed") {
       pushed += 1;
+    } else if (outcome === "uncertain") {
+      uncertain += 1;
     }
   }
 
-  return pushed;
+  return { pushed, uncertain };
 }
 
 /**
@@ -213,18 +341,22 @@ export async function pushFollowedPostCommentDigestForPost(postId: string, calle
   }));
 
   let pushed = 0;
+  let uncertain = 0;
   let spacingIndex = 0;
   for (const follow of follows) {
     if (spacingIndex > 0) {
       await delay(perUserSpacingMs);
     }
     spacingIndex += 1;
-    if (await processFollowDigest(follow, caller, logger, now)) {
+    const outcome = await processFollowDigest(follow, caller, logger, now);
+    if (outcome === "pushed") {
       pushed += 1;
+    } else if (outcome === "uncertain") {
+      uncertain += 1;
     }
   }
 
-  return { follows: follows.length, pushed };
+  return { follows: follows.length, pushed, uncertain };
 }
 
 export function collectCommentPreviews(rawColumns: unknown[]): string[] {

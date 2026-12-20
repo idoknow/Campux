@@ -50,6 +50,8 @@ export const defaultMetadata: TenantMetadata = {
   followedPostCommentNotifyEnabled: true,
   enableCommentManagement: false,
   allowUserDeleteOwnPostComments: false,
+  enableWebComments: false,
+  enableCommentQzoneSync: false,
   availableFonts: [],
   availableBgColors: [],
   availableTextColors: [],

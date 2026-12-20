@@ -1551,13 +1551,152 @@ export class OneBotRuntime {
     });
   }
 
+  private resolveActionFailure(response: OneBotActionResponse, action: string): Error | null {
+    if (response.status && response.status !== "ok") {
+      return new BotWorkflowError(response.message || response.wording || `OneBot 动作 ${action} 执行失败`, 502);
+    }
+    if (typeof response.retcode === "number" && response.retcode !== 0) {
+      return new BotWorkflowError(response.message || response.wording || `OneBot 动作 ${action} 返回 ${response.retcode}`, 502);
+    }
+    return null;
+  }
+
   /**
-   * Sends a private message to a user via the first online, enabled bot of the
-   * tenant that succeeds. Returns true if delivered. Used by the followed-post
-   * comment digest scheduler so a user with multiple walls/bots only gets one
-   * copy of each digest instead of one per bot.
+   * 发送私聊消息到指定租户/墙号绑定的 OneBot socket。
+   * 发送与 ACK 阶段独立于租约事务：事务失败不会把可能已送达的消息误报为 failed，
+   * 避免调用方切换到其它 bot 重复发送。
    */
-  async sendPrivateMessageViaTenantBots(tenantId: string, userQqUin: string | bigint, message: string): Promise<boolean> {
+  private async sendPrivateMessageViaBoundBot(
+    tenantId: string,
+    botAccountId: string,
+    botQqUin: string,
+    userQqUin: string | bigint,
+    message: string,
+  ): Promise<"delivered" | "unknown" | "failed"> {
+    const connection = this.findConnection(botQqUin, { tenantId, botAccountId });
+    if (!connection) {
+      return "failed";
+    }
+    let tenantActive = false;
+    try {
+      tenantActive = await this.ensureConnectionTenantActive(connection);
+    } catch (error) {
+      this.logger.warn({ error, botAccountId, botQqUin, tenantId }, "failed to verify tenant activity before sending private message");
+      return "failed";
+    }
+    if (!tenantActive) {
+      return "failed";
+    }
+    if (
+      !this.connections.has(connection)
+      || connection.socket.readyState !== 1
+      || !this.interactionFence.isCurrent(connection.permit)
+    ) {
+      return "failed";
+    }
+
+    const action = "send_private_msg";
+    const echo = `campux:${crypto.randomUUID()}`;
+    const payload = {
+      action,
+      params: {
+        user_id: Number(userQqUin),
+        message,
+      },
+      echo,
+    };
+    let phase: "prepared" | "sent" | "acked" | "send_failed" = "prepared";
+    let acknowledged: OneBotActionResponse | null = null;
+    // 阶段在 Promise 回调中更新，使用函数读取避免 TS 控制流把闭包内赋值误判为未发生。
+    const currentPhase = (): string => phase;
+
+    try {
+      const leased = await runWithActiveTenantLease(prisma, connection.tenantId, async () => {
+        return new Promise<OneBotActionResponse>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            this.pendingActions.delete(echo);
+            reject(new OneBotActionTimeoutError(`OneBot 动作 ${action} 等待响应超时`));
+          }, 8_000);
+          this.pendingActions.set(echo, {
+            tenantId: connection.tenantId,
+            permit: connection.permit,
+            connection,
+            resolve: (value: unknown) => {
+              acknowledged = value as OneBotActionResponse;
+              phase = "acked";
+              resolve(value as OneBotActionResponse);
+            },
+            reject,
+            timer,
+          });
+          try {
+            connection.socket.send(JSON.stringify(payload), (error) => {
+              if (error) {
+                phase = "send_failed";
+                clearTimeout(timer);
+                this.pendingActions.delete(echo);
+                reject(error);
+              }
+            });
+            if (phase !== "send_failed") {
+              phase = "sent";
+            }
+          } catch (error) {
+            phase = "send_failed";
+            clearTimeout(timer);
+            this.pendingActions.delete(echo);
+            reject(error instanceof Error ? error : new Error(String(error)));
+          }
+        });
+      });
+      if (!leased.active) {
+        // 租约未执行回调，确认发送尚未开始。
+        return "failed";
+      }
+      const response = acknowledged ?? leased.value;
+      const failure = this.resolveActionFailure(response, action);
+      if (failure) {
+        this.logger.warn({ error: failure, botAccountId, botQqUin, tenantId }, "OneBot private message rejected");
+        return "failed";
+      }
+      return "delivered";
+    } catch (error) {
+      if (acknowledged) {
+        const failure = this.resolveActionFailure(acknowledged, action);
+        if (failure) {
+          this.logger.warn({ error: failure, botAccountId, botQqUin, tenantId }, "OneBot private message rejected");
+          return "failed";
+        }
+        // 已收到 OneBot ACK，仅租约事务提交失败：消息已经送达。
+        this.logger.warn({ error, botAccountId, botQqUin, tenantId }, "private message lease failed after acknowledgement");
+        return "delivered";
+      }
+      if (currentPhase() === "sent") {
+        const pending = this.pendingActions.get(echo);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingActions.delete(echo);
+        }
+        this.logger.warn({ error, botAccountId, botQqUin, tenantId }, "private message delivery uncertain after dispatch");
+        return "unknown";
+      }
+      this.logger.warn({ error, botAccountId, botQqUin, tenantId }, "failed to send private message via tenant bot");
+      return "failed";
+    }
+  }
+
+  /**
+   * Sends a private message via the first online, enabled bot of the tenant
+   * (excluding an already-tried bot when requested). Returns delivery status:
+   * `unknown` means the request may have reached the recipient (timeout/disconnect
+   * after send) and callers must not retry through another bot.
+   */
+  async sendPrivateMessageViaTenantBots(
+    tenantId: string,
+    userQqUin: string | bigint,
+    message: string,
+    excludeBotAccountId?: string,
+  ): Promise<"delivered" | "unknown" | "failed"> {
     const bots = await prisma.botAccount.findMany({
       where: {
         tenantId,
@@ -1568,18 +1707,45 @@ export class OneBotRuntime {
       },
     });
     for (const bot of bots) {
-      const status = this.getBotConnectionStatus(bot.qqUin.toString());
-      if (!status.online) {
+      if (excludeBotAccountId && bot.id === excludeBotAccountId) {
         continue;
       }
-      try {
-        await this.sendPrivateMessage(bot.qqUin.toString(), userQqUin, message);
-        return true;
-      } catch (error) {
-        this.logger.warn({ error, botQqUin: bot.qqUin.toString(), tenantId }, "failed to send private message via tenant bot");
+      const outcome = await this.sendPrivateMessageViaBoundBot(tenantId, bot.id, bot.qqUin.toString(), userQqUin, message);
+      if (outcome === "delivered" || outcome === "unknown") {
+        return outcome;
       }
     }
-    return false;
+    return "failed";
+  }
+
+  /**
+   * Sends a private message via a specific tenant bot account when it is online.
+   * Does not scan other bots itself; callers own fallback so the already-tried
+   * bot is not attempted twice.
+   */
+  async sendPrivateMessageViaTenantBotAccount(
+    tenantId: string,
+    botAccountId: string,
+    userQqUin: string | bigint,
+    message: string,
+  ): Promise<"delivered" | "unknown" | "failed"> {
+    let bot;
+    try {
+      bot = await prisma.botAccount.findFirst({
+        where: {
+          id: botAccountId,
+          tenantId,
+          enabled: true,
+        },
+      });
+    } catch (error) {
+      this.logger.warn({ error, botAccountId, tenantId }, "failed to look up preferred tenant bot for private message");
+      return "failed";
+    }
+    if (!bot) {
+      return "failed";
+    }
+    return this.sendPrivateMessageViaBoundBot(tenantId, bot.id, bot.qqUin.toString(), userQqUin, message);
   }
 
   async sendGroupMessage(botQqUin: string, groupId: string | bigint, message: unknown) {
@@ -1732,12 +1898,9 @@ export class OneBotRuntime {
       throw new BotWorkflowError("校园墙已暂停或归档", 409);
     }
     const response = leased.value;
-
-    if (response.status && response.status !== "ok") {
-      throw new BotWorkflowError(response.message || response.wording || `OneBot 动作 ${action} 执行失败`, 502);
-    }
-    if (typeof response.retcode === "number" && response.retcode !== 0) {
-      throw new BotWorkflowError(response.message || response.wording || `OneBot 动作 ${action} 返回 ${response.retcode}`, 502);
+    const failure = this.resolveActionFailure(response, action);
+    if (failure) {
+      throw failure;
     }
 
     return response.data;
@@ -5422,12 +5585,13 @@ export class OneBotRuntime {
     pending.resolve(response);
   }
 
-  private findConnection(botQqUin: string) {
+  private findConnection(botQqUin: string, binding?: { tenantId: string; botAccountId: string }) {
     for (const connection of this.connections) {
       if (
         connection.selfId === botQqUin
         && connection.socket.readyState === 1
         && this.interactionFence.isCurrent(connection.permit)
+        && (!binding || (connection.tenantId === binding.tenantId && connection.botAccountId === binding.botAccountId))
       ) {
         return connection;
       }

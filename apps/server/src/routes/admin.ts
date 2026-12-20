@@ -1497,12 +1497,14 @@ export function registerAdminRoutes(app: FastifyInstance, queue: RuntimeQueue, o
       action: "post.comment_digest.push",
       targetType: "post",
       targetId: post.id,
+      detail: { follows: result.follows, pushed: result.pushed, uncertain: result.uncertain },
     });
 
     return {
       ok: true,
       follows: result.follows,
       pushed: result.pushed,
+      uncertain: result.uncertain,
     };
   });
 }

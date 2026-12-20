@@ -34,6 +34,8 @@ import type { GraduationItem } from "@/features/graduation/GraduationReview";
 import { GraduationCapIcon } from "lucide-react";
 import { GraduationPendingReview, GraduationRejectDialog, useGraduationReviewQueue } from "@/features/graduation/GraduationReview";
 import { TodayInHistoryPanel } from "./TodayInHistoryPanel";
+import { CommentsPanel } from "./CommentsPanel";
+import { ImageLightboxContext, QZoneCommentImages, type PostImage } from "./qzone-comment-images";
 import { api } from "@/lib/api";
 import { renderMarkdown } from "@/lib/markdown";
 import { statusBadge } from "@/features/services/campaign-types";
@@ -52,14 +54,6 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-
-type PostImage = {
-  kind?: "image";
-  key?: string;
-  url?: string;
-  fileName?: string;
-  contentType?: string;
-};
 
 type RenderPreviewState = {
   open: boolean;
@@ -101,15 +95,7 @@ type ImagePreviewState = {
 };
 
 // 让深层嵌套的评论配图也能复用顶层看图浮窗，避免逐层透传回调
-type ImageLightbox = (images: PostImage[], index: number, title: string) => void;
-const ImageLightboxContext = createContext<ImageLightbox | null>(null);
-
 const MarkdownContext = createContext(false);
-
-function useImageLightbox(): ImageLightbox {
-  const open = useContext(ImageLightboxContext);
-  return open ?? (() => undefined);
-}
 
 const postCardPalettes = [
   "border-slate-200 bg-white",
@@ -268,6 +254,8 @@ export function PostsPage({
   enableTodayInHistory,
   enableCommentManagement,
   allowUserDeleteOwnPostComments,
+  enableWebComments,
+  enableCommentQzoneSync,
   onMinePageChange,
   onTabChange,
   onRefresh,
@@ -288,6 +276,8 @@ export function PostsPage({
   enableTodayInHistory?: boolean;
   enableCommentManagement?: boolean;
   allowUserDeleteOwnPostComments?: boolean;
+  enableWebComments?: boolean;
+  enableCommentQzoneSync?: boolean;
   onMinePageChange: (page: number) => void;
   onTabChange: (tab: PostsTab) => void;
   onRefresh: () => Promise<void>;
@@ -303,10 +293,12 @@ export function PostsPage({
   const [aiFeedbackEnabled, setAiFeedbackEnabled] = useState(true);
   const aiFeedbackEnabledRef = useRef(true);
   const aiFeedbackAvailabilitySeqRef = useRef(0);
-  const applyAiFeedbackAvailability = (next: boolean, seq: number) => {
+  const [aiReviewEnabled, setAiReviewEnabled] = useState(false);
+  const applyAiFeedbackAvailability = (next: boolean, seq: number, reviewEnabled: boolean) => {
     if (seq !== aiFeedbackAvailabilitySeqRef.current) return;
     aiFeedbackEnabledRef.current = next;
     setAiFeedbackEnabled(next);
+    setAiReviewEnabled(reviewEnabled);
   };
   const [reviewLoading, setReviewLoading] = useState(false);
   const [pendingRecallLoading, setPendingRecallLoading] = useState(false);
@@ -327,6 +319,16 @@ export function PostsPage({
   const [publishedLoading, setPublishedLoading] = useState(false);
   const [publishedPage, setPublishedPage] = useState(1);
   const [publishedKeyword, setPublishedKeyword] = useState("");
+  // 轮询静默刷新时始终按当前页面/筛选/关键词拉取，避免点击刷新后切页被旧闭包覆盖。
+  const publishedQueryRef = useRef({ page: publishedPage, tagFilter: publishedTagFilter, keyword: publishedKeyword, limit: publishedPagination.limit });
+  publishedQueryRef.current = { page: publishedPage, tagFilter: publishedTagFilter, keyword: publishedKeyword, limit: publishedPagination.limit };
+  // 前台查询序号：仅前台/搜索请求推进，用于拒绝过期查询响应；静默刷新不推进它，失败时不会作废前台成功结果。
+  const publishedRequestSeqRef = useRef(0);
+  // 仅前台请求管理加载态。
+  const publishedForegroundSeqRef = useRef(0);
+  // 所有列表请求的全局发起顺序与实际写入顺序：避免后返回的旧请求覆盖较新的成功结果；失败请求不推进写入顺序。
+  const publishedRequestOrderRef = useRef(0);
+  const publishedLatestWriteOrderRef = useRef(0);
   const [mineKeyword, setMineKeyword] = useState("");
   const [mineSearchPosts, setMineSearchPosts] = useState<PostItem[] | null>(null);
   const [mineSearchPagination, setMineSearchPagination] = useState<Pagination | null>(null);
@@ -408,11 +410,12 @@ export function PostsPage({
   const [busyFollowPostId, setBusyFollowPostId] = useState("");
   const [busyCommentKey, setBusyCommentKey] = useState("");
   const [busyMetricRefreshKey, setBusyMetricRefreshKey] = useState("");
+  const busyMetricRefreshRef = useRef(false);
   // 无 Bot 模式：「已在空间手动删除」确认中的稿件 id，避免重复点。
   const [busyManualRecallKey, setBusyManualRecallKey] = useState("");
   // 无 Bot 模式：「退回待发布」处理中的稿件 id。
   const [busyManualRevertKey, setBusyManualRevertKey] = useState("");
-  // 「那年今日」面板在挂载时拉取数据：评论删除 / 指标刷新后递增此 key 强制重挂载重拉。
+  // 「那年今日」面板通过 reloadKey 后台重拉数据（不重挂载），删除评论 / 指标刷新后保留评论草稿。
   const [historyPanelReloadKey, setHistoryPanelReloadKey] = useState(0);
   const [autoFollowBusy, setAutoFollowBusy] = useState(false);
   const [approveAllOpen, setApproveAllOpen] = useState(false);
@@ -1231,8 +1234,8 @@ export function PostsPage({
     if (!visible || activeTab !== "review" || !canReview) return;
     const availabilitySeq = ++aiFeedbackAvailabilitySeqRef.current;
     let cancelled = false;
-    void api<{ enabled: boolean }>("/api/review/ai-feedback/availability")
-      .then((data) => { if (!cancelled) applyAiFeedbackAvailability(data.enabled !== false, availabilitySeq); })
+    void api<{ enabled: boolean; aiReviewEnabled?: boolean }>("/api/review/ai-feedback/availability")
+      .then((data) => { if (!cancelled) applyAiFeedbackAvailability(data.enabled !== false, availabilitySeq, data.aiReviewEnabled === true); })
       .catch(() => undefined);
     return () => {
       cancelled = true;
@@ -1349,9 +1352,9 @@ export function PostsPage({
     const availabilitySeq = ++aiFeedbackAvailabilitySeqRef.current;
     setPendingRecallLoading(true);
     try {
-      const data = await api<{ posts: ReviewPostItem[]; pagination: Pagination; aiFeedbackEnabled?: boolean }>(`/api/review/posts?${params}`);
+      const data = await api<{ posts: ReviewPostItem[]; pagination: Pagination; aiFeedbackEnabled?: boolean; aiReviewEnabled?: boolean }>(`/api/review/posts?${params}`);
       setPendingRecallPosts(data.posts);
-      applyAiFeedbackAvailability(data.aiFeedbackEnabled !== false, availabilitySeq);
+      applyAiFeedbackAvailability(data.aiFeedbackEnabled !== false, availabilitySeq, data.aiReviewEnabled === true);
     } finally {
       setPendingRecallLoading(false);
     }
@@ -1374,16 +1377,19 @@ export function PostsPage({
     const availabilitySeq = ++aiFeedbackAvailabilitySeqRef.current;
     setReviewLoading(true);
     try {
-      const data = await api<{ posts: ReviewPostItem[]; pagination: Pagination; aiFeedbackEnabled?: boolean }>(`/api/review/posts?${params}`);
+      const data = await api<{ posts: ReviewPostItem[]; pagination: Pagination; aiFeedbackEnabled?: boolean; aiReviewEnabled?: boolean }>(`/api/review/posts?${params}`);
       setReviewPosts(data.posts);
       setReviewPagination(data.pagination);
-      applyAiFeedbackAvailability(data.aiFeedbackEnabled !== false, availabilitySeq);
+      applyAiFeedbackAvailability(data.aiFeedbackEnabled !== false, availabilitySeq, data.aiReviewEnabled === true);
     } finally {
       setReviewLoading(false);
     }
   }
 
   async function refreshPublishedFeed(page = publishedPage, tagFilter = publishedTagFilter) {
+    const requestSeq = ++publishedRequestSeqRef.current;
+    const foregroundSeq = ++publishedForegroundSeqRef.current;
+    const requestOrder = ++publishedRequestOrderRef.current;
     const params = new URLSearchParams({
       page: String(page),
       limit: String(publishedPagination.limit),
@@ -1394,11 +1400,50 @@ export function PostsPage({
     setPublishedLoading(true);
     try {
       const data = await api<{ items: PublishedFeedItem[]; pagination: Pagination }>(`/api/posts/published?${params}`);
+      if (requestSeq !== publishedRequestSeqRef.current || requestOrder < publishedLatestWriteOrderRef.current) return;
+      publishedLatestWriteOrderRef.current = requestOrder;
+      publishedItemsRef.current = data.items;
       setPublishedItems(data.items);
       setPublishedPagination(data.pagination);
     } finally {
-      setPublishedLoading(false);
+      if (foregroundSeq === publishedForegroundSeqRef.current) {
+        setPublishedLoading(false);
+      }
     }
+  }
+
+  // 指标刷新轮询专用：只静默拉取当前已发布列表（带当前筛选/关键词），不触发整页刷新加载态。
+  async function refreshPublishedFeedSilently() {
+    const query = publishedQueryRef.current;
+    const foregroundSeqAtStart = publishedRequestSeqRef.current;
+    const requestOrder = ++publishedRequestOrderRef.current;
+    const params = new URLSearchParams({
+      page: String(query.page),
+      limit: String(query.limit),
+    });
+    if (query.tagFilter !== "all") {
+      params.set("tag", query.tagFilter);
+    }
+    const keyword = query.keyword.trim();
+    if (keyword) {
+      params.set("q", keyword);
+    }
+    const data = await api<{ items: PublishedFeedItem[]; pagination: Pagination }>(`/api/posts/published?${params}`);
+    const currentQuery = publishedQueryRef.current;
+    if (
+      foregroundSeqAtStart !== publishedRequestSeqRef.current
+      || requestOrder < publishedLatestWriteOrderRef.current
+      || currentQuery.page !== query.page
+      || currentQuery.tagFilter !== query.tagFilter
+      || currentQuery.keyword !== query.keyword
+      || currentQuery.limit !== query.limit
+    ) {
+      return;
+    }
+    publishedLatestWriteOrderRef.current = requestOrder;
+    publishedItemsRef.current = data.items;
+    setPublishedItems(data.items);
+    setPublishedPagination(data.pagination);
   }
 
   async function refreshPublishedTags() {
@@ -1681,75 +1726,108 @@ export function PostsPage({
     }
   }
 
-  async function deletePostComment(postId: string, commentId: string, attemptId: string | null) {
-    if (!attemptId) {
-      toast.error("缺少评论所属的发布记录，无法删除");
-      return;
-    }
-    if (!window.confirm("确定删除这条评论吗？删除通过墙号在 QQ 空间执行，不可恢复。")) {
-      return;
+  async function deletePostComment(postId: string, commentId: string, attemptId: string | null): Promise<boolean> {
+    if (!window.confirm("确定删除这条评论吗？删除后不可恢复。")) {
+      return false;
     }
     setBusyCommentKey(`${postId}:${commentId}`);
+    let response: { ok?: boolean; results?: Array<{ localOnly?: boolean; message?: string }> } | null = null;
     try {
-      await api(`/api/posts/${postId}/comments/${commentId}`, {
+      response = await api<{ ok?: boolean; results?: Array<{ localOnly?: boolean; message?: string }> }>(`/api/posts/${postId}/comments/${commentId}`, {
         method: "DELETE",
-        body: JSON.stringify({ attemptId }),
+        ...(attemptId ? { body: JSON.stringify({ attemptId }) } : {}),
       });
-      toast.success("评论已删除。");
-      await refreshAll();
-      // 「那年今日」面板只在挂载时拉数据，删除评论后重挂载让历史标签页同步。
-      setHistoryPanelReloadKey((key) => key + 1);
     } catch (caught) {
       toast.error(caught instanceof Error ? caught.message : "删除失败");
-    } finally {
       setBusyCommentKey("");
+      return false;
     }
+    const localOnlyResult = Array.isArray(response?.results)
+      ? response.results.find((item) => item.localOnly)
+      : undefined;
+    if (localOnlyResult) {
+      toast.warning(localOnlyResult.message || "站内评论已删除；空间楼中楼回复暂不支持从网页删除，请到 QQ 空间手动删除");
+    } else {
+      toast.success("评论已删除。");
+    }
+    // 删除已经成功：只做静默刷新，避免进入加载态卸载评论面板而丢失未发送草稿与回复目标。
+    try {
+      if (activeTab === "published") {
+        await refreshPublishedFeedSilently();
+      }
+    } catch {
+      // 忽略静默刷新失败，评论区会在本地重新拉取。
+    }
+    // 「那年今日」面板改为后台重拉（不重挂载），保留已挂载评论区的草稿。
+    setHistoryPanelReloadKey((key) => key + 1);
+    setBusyCommentKey("");
+    return true;
   }
 
-  // 手动刷新一条（或一批）稿件的 QZone 指标与评论：入队刷新任务后有界轮询拉取列表。
-  // 任务走逐墙号限速，墙号刚刷新过会被延后，完成时间不定：3s 间隔最多轮询 8 次，
-  // 目标卡片的 checkedAt 变化即提前结束；结束后重挂载「那年今日」面板同步最新数据。
+  // 手动刷新一条（或一批）稿件的 QZone 指标与评论：入队刷新任务后轮询队列状态。
+  // 不以 metric.checkedAt 判断完成：服务端 claim 会提前改写它，此时 QZone 请求还没返回；
+  // 改为查询任务是否仍在队列/处理中，完成后静默拉取列表；CommentsPanel 随快照时间变化自动重拉评论。
   async function refreshPostQzoneMetrics(itemKey: string, postIds: string[]) {
-    if (postIds.length === 0 || busyMetricRefreshKey) {
+    if (postIds.length === 0 || busyMetricRefreshRef.current) {
       return;
     }
+    busyMetricRefreshRef.current = true;
     setBusyMetricRefreshKey(itemKey);
     try {
-      const result = await api<{ enqueued: number; total: number }>("/api/posts/qzone-metrics/refresh", {
+      const result = await api<{ enqueued: number; total: number; attemptIds?: string[] }>("/api/posts/qzone-metrics/refresh", {
         method: "POST",
         body: JSON.stringify({ postIds }),
       });
+      const attemptIds = Array.isArray(result.attemptIds) ? result.attemptIds : [];
       toast.success(result.enqueued > 0 ? "已加入刷新队列，稍候自动更新。" : "刷新任务已在队列中，请稍候。");
-      // 读 ref 而不是渲染闭包里的数组：refreshAll 触发 setState 后闭包不会更新。
-      // 多墙号卡片每个目标各自刷新，逐目标记录初始 checkedAt，等全部目标的
-      // checkedAt 都变化后才提前退出，避免只看聚合时间漏等其余墙号的数据。
-      const targetKey = (target: { attemptId: string | null; qzoneTid: string }) => target.attemptId ?? target.qzoneTid;
-      const checkedAtBefore = new Map(
-        (publishedItemsRef.current.find((item) => item.key === itemKey)?.qzoneStats?.targets ?? [])
-          .map((target) => [targetKey(target), target.checkedAt] as const),
-      );
-      const allTargetsRefreshed = () => {
-        const targets = publishedItemsRef.current.find((item) => item.key === itemKey)?.qzoneStats?.targets ?? [];
-        return targets.length > 0 && targets.every((target) => {
-          const before = checkedAtBefore.get(targetKey(target));
-          return target.checkedAt !== null && target.checkedAt !== before;
-        });
-      };
-      for (let attempt = 0; attempt < 8; attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 3_000));
-        try {
-          await refreshAll();
-        } catch {
-          // 单次轮询拉取失败不打断整体流程，下一轮继续尝试。
+      let completed = attemptIds.length === 0;
+      if (!completed) {
+        const attemptIdChunks: string[][] = [];
+        for (let index = 0; index < attemptIds.length; index += 40) {
+          attemptIdChunks.push(attemptIds.slice(index, index + 40));
         }
-        if (allTargetsRefreshed()) {
-          break;
+        for (let attempt = 0; attempt < 30; attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 2_000));
+          try {
+            await refreshPublishedFeedSilently();
+          } catch {
+            // 单次轮询拉取失败不打断整体流程，下一轮继续尝试。
+          }
+          try {
+            const pendingIds: string[] = [];
+            let allQueriesSucceeded = true;
+            for (const chunk of attemptIdChunks) {
+              const statusUrl = `/api/posts/qzone-metrics/refresh-status?attemptIds=${encodeURIComponent(chunk.join(","))}`;
+              try {
+                const status = await api<{ pendingAttemptIds: string[] }>(statusUrl);
+                pendingIds.push(...status.pendingAttemptIds);
+              } catch {
+                allQueriesSucceeded = false;
+              }
+            }
+            if (allQueriesSucceeded && pendingIds.length === 0) {
+              completed = true;
+              break;
+            }
+          } catch {
+            // 状态查询偶发失败时继续下一轮，直到轮询上限。
+          }
         }
+      }
+      // 任务完成（或轮询窗口结束）后再拉一次，把最终指标与快照时间写回界面。
+      try {
+        await refreshPublishedFeedSilently();
+      } catch {
+        // 最终拉取失败时保留上一轮结果，不额外报错打断关闭加载态。
+      }
+      if (!completed) {
+        toast.info("刷新任务仍在后台处理，完成后可再点一次刷新查看。");
       }
       setHistoryPanelReloadKey((key) => key + 1);
     } catch (caught) {
       toast.error(caught instanceof Error ? caught.message : "刷新失败");
     } finally {
+      busyMetricRefreshRef.current = false;
       setBusyMetricRefreshKey("");
     }
   }
@@ -2021,6 +2099,9 @@ export function PostsPage({
 
   async function searchPublishedFeed(page = 1) {
     const keyword = publishedKeyword.trim();
+    const requestSeq = ++publishedRequestSeqRef.current;
+    const foregroundSeq = ++publishedForegroundSeqRef.current;
+    const requestOrder = ++publishedRequestOrderRef.current;
     const params = new URLSearchParams({
       page: String(page),
       limit: String(publishedPagination.limit),
@@ -2034,12 +2115,19 @@ export function PostsPage({
     setPublishedLoading(true);
     try {
       const data = await api<{ items: PublishedFeedItem[]; pagination: Pagination }>(`/api/posts/published?${params}`);
+      if (requestSeq !== publishedRequestSeqRef.current || requestOrder < publishedLatestWriteOrderRef.current) return;
+      publishedLatestWriteOrderRef.current = requestOrder;
+      publishedItemsRef.current = data.items;
       setPublishedItems(data.items);
       setPublishedPagination(data.pagination);
     } catch (caught) {
-      toast.error(caught instanceof Error ? caught.message : "搜索失败");
+      if (requestSeq === publishedRequestSeqRef.current) {
+        toast.error(caught instanceof Error ? caught.message : "搜索失败");
+      }
     } finally {
-      setPublishedLoading(false);
+      if (foregroundSeq === publishedForegroundSeqRef.current) {
+        setPublishedLoading(false);
+      }
     }
   }
 
@@ -2239,7 +2327,10 @@ export function PostsPage({
                       busy: busyMetricRefreshKey === item.key,
                       onRefresh: () => void refreshPostQzoneMetrics(item.key, item.posts.map((post) => post.id)),
                     } : null}
-                    recallAction={isAdmin && item.kind === "single" && item.posts[0] && (item.manualPublishUrl || (item.qzoneStats?.targets.length ?? 0) === 0) ? {
+                    enableWebComments={Boolean(enableWebComments)}
+                    enableCommentQzoneSync={Boolean(enableCommentQzoneSync)}
+                    onDeleteComment={deletePostComment}
+                    recallAction={isAdmin && item.kind === "single" && item.posts[0] && (item.manualPublishedAt || item.manualPublishUrl || !item.hasPublishRecord) ? {
                       busy: busyManualRecallKey === item.posts[0]!.id,
                       onConfirmDeleted: () => void confirmManualRecallDone(item.posts[0]!.displayId, item.posts[0]!.id),
                     } : null}
@@ -2256,9 +2347,9 @@ export function PostsPage({
         </TabsContent>
         {showHistoryTab ? (
           <TabsContent value="history" className="mt-3 min-h-0 flex-1 overflow-y-auto pb-24 pr-1 md:pb-6">
-            {/* key 递增时强制重挂载：面板只在挂载时拉数据，删除评论 / 指标刷新后靠它同步。 */}
+            {/* 递增 reloadKey 让面板后台重拉数据，不重挂载评论面板（保留草稿）。 */}
             <TodayInHistoryPanel
-                key={historyPanelReloadKey}
+                reloadKey={historyPanelReloadKey}
                 renderItem={(item) => (
                   <PublishedFeedCard
                     item={item}
@@ -2275,6 +2366,9 @@ export function PostsPage({
                       busy: busyMetricRefreshKey === item.key,
                       onRefresh: () => void refreshPostQzoneMetrics(item.key, item.posts.map((post) => post.id)),
                     } : null}
+                    enableWebComments={Boolean(enableWebComments)}
+                    enableCommentQzoneSync={Boolean(enableCommentQzoneSync)}
+                    onDeleteComment={deletePostComment}
                   />
                 )}
               />
@@ -2648,6 +2742,7 @@ export function PostsPage({
         {...(detailPost ? { onCancelAutoDecision: (post: ReviewPostItem) => cancelAutoDecision(post) } : {})}
         onAiFeedback={submitAiFeedback}
         aiFeedbackEnabled={aiFeedbackEnabled}
+        aiReviewEnabled={aiReviewEnabled}
         onTagsChanged={() => void onRefresh()}
         onRetryAiReview={retryAiReview}
         isAdmin={isAdmin}
@@ -3048,6 +3143,7 @@ function PostDetailDialog({
   onCancelAutoDecision,
   onAiFeedback,
   aiFeedbackEnabled = true,
+  aiReviewEnabled = false,
   onTagsChanged,
   onRetryAiReview,
   isAdmin = false,
@@ -3058,6 +3154,7 @@ function PostDetailDialog({
   recallBusy?: boolean;
   isAdmin?: boolean;
   aiFeedbackEnabled?: boolean;
+  aiReviewEnabled?: boolean;
   onOpenChange: (open: boolean) => void;
   onPreview: (post: ReviewPostItem) => void;
   onImagePreview: (post: ReviewPostItem, images: PostImage[], index: number) => void;
@@ -3273,7 +3370,7 @@ function PostDetailDialog({
                 </> : (
                   <div className="flex flex-wrap items-center gap-2">
                     <p className="text-xs font-semibold">AI 辅助审核{post.aiReview.status === "unavailable" ? "不可用" : "失败"}；请按人工流程审核。</p>
-                    {onRetryAiReview && post.status === "pending_approval" ? (
+                    {aiReviewEnabled && onRetryAiReview && post.status === "pending_approval" ? (
                       <Button size="sm" variant="outline" disabled={aiRetryBusy} onClick={() => { setAiRetryBusy(true); void Promise.resolve(onRetryAiReview(post)).finally(() => setAiRetryBusy(false)); }}>
                         {aiRetryBusy ? <LoaderIcon className="mr-1 size-4 animate-spin" /> : <RotateCcwIcon className="mr-1 size-4" />}
                         重新发起 AI 分析
@@ -3282,7 +3379,7 @@ function PostDetailDialog({
                   </div>
                 )}
               </div>
-            ) : post.status === "pending_approval" && onRetryAiReview ? (
+            ) : aiReviewEnabled && post.status === "pending_approval" && onRetryAiReview ? (
               <div className="grid gap-2 rounded-md border border-amber-200 bg-amber-50/70 p-3 text-xs dark:border-amber-900/60 dark:bg-amber-950/20 dark:text-amber-100">
                 <p className="font-semibold text-amber-900 dark:text-amber-100">该稿件还没有 AI 分析记录（投稿时 AI 审核未开启）。</p>
                 <div>
@@ -4100,6 +4197,8 @@ type CommentModeration = {
   onDelete: (postId: string, commentId: string, attemptId: string | null) => void;
 };
 
+type DeleteCommentHandler = (postId: string, commentId: string, attemptId: string | null) => Promise<boolean> | boolean | void;
+
 function PublishedFeedCard({
   item,
   canViewIdentity,
@@ -4107,6 +4206,9 @@ function PublishedFeedCard({
   onImagePreview,
   commentModeration,
   metricRefresh,
+  enableWebComments,
+  enableCommentQzoneSync,
+  onDeleteComment,
   recallAction,
   revertAction,
 }: {
@@ -4116,12 +4218,17 @@ function PublishedFeedCard({
   onImagePreview: (images: PostImage[], index: number, title: string) => void;
   commentModeration: CommentModeration | null;
   metricRefresh: { busy: boolean; onRefresh: () => void } | null;
+  enableWebComments?: boolean;
+  enableCommentQzoneSync?: boolean;
+  onDeleteComment?: DeleteCommentHandler | undefined;
   /** 无 Bot 模式：管理员手动发出去的稿件，只能到空间删完后回来确认。 */
   recallAction?: { busy: boolean; onConfirmDeleted: () => void } | null;
   /** 无 Bot 模式：管理员手动确认的稿件可以退回待发布（发错了重来）。 */
   revertAction?: { busy: boolean; onRevert: () => void } | null;
 }) {
   const isBatch = item.kind === "batch";
+  const targets = item.qzoneStats?.targets ?? [];
+  const hasTargets = targets.length > 0;
   // 管理员可删任意稿件评论：取首条稿件 id 当接口参数（服务端按角色放行）。
   // 普通用户仅可删自己稿件下的评论：批量稿件共享同一条说说，若批次内作者混杂，
   // 服务端只校验传入的稿件归属，会越权删到他人稿件的评论，因此混合批次整体禁用。
@@ -4244,7 +4351,24 @@ function PublishedFeedCard({
         )}
 
         {/* 互动数据按说说聚合，整张卡片只显示一份 */}
-        <QZoneStatsBlock stats={item.qzoneStats} moderation={moderation} canViewDeleted={canViewDeleted} />
+        <QZoneStatsBlock
+          stats={item.qzoneStats}
+          moderation={moderation}
+          canViewDeleted={canViewDeleted}
+          enableWebComments={Boolean(enableWebComments)}
+          enableCommentQzoneSync={Boolean(enableCommentQzoneSync)}
+          postId={item.posts[0]?.id ?? ""}
+          onDeleteComment={onDeleteComment}
+        />
+        {/* 没有 QZone 发布目标的已发布稿件（手动发布、发布失败等）仅渲染一个纯站内评论区 */}
+        {enableWebComments && !hasTargets && item.posts[0] ? (
+          <CommentsPanel
+            postId={item.posts[0].id}
+            attemptId={null}
+            canModerate={canViewDeleted}
+            onDelete={onDeleteComment ?? (() => undefined)}
+          />
+        ) : null}
       </CardContent>
     </Card>
   );
@@ -4327,7 +4451,22 @@ function PostTextBlock({ text, createdAt, updatedAt, compact = false, textColor 
   );
 }
 
-function QZoneStatsBlock({ stats, moderation, canViewDeleted }: { stats: PostItem["qzoneStats"]; moderation: { deletePostId: string; busyKey: string; onDelete: (postId: string, commentId: string, attemptId: string | null) => void } | null; canViewDeleted: boolean }) {
+function QZoneStatsBlock({
+  stats,
+  moderation,
+  canViewDeleted,
+  enableWebComments,
+  postId,
+  onDeleteComment,
+}: {
+  stats: PostItem["qzoneStats"];
+  moderation: { deletePostId: string; busyKey: string; onDelete: (postId: string, commentId: string, attemptId: string | null) => void } | null;
+  canViewDeleted: boolean;
+  enableWebComments: boolean;
+  enableCommentQzoneSync?: boolean;
+  postId: string;
+  onDeleteComment?: DeleteCommentHandler | undefined;
+}) {
   if (!stats) {
     return null;
   }
@@ -4346,47 +4485,60 @@ function QZoneStatsBlock({ stats, moderation, canViewDeleted }: { stats: PostIte
         const hasCounts =
           target.visitorCount !== null || target.likeCount !== null || target.commentCount !== null || target.forwardCount !== null;
         const key = `${target.qzoneTid}-${target.targetName}`;
-
-        if (target.lastError) {
-          return (
-            <div
-              key={key}
-              className="flex gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] font-semibold leading-5 text-amber-900"
-            >
-              <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
-              <span className="min-w-0 break-words">
-                {multi ? `${target.botName ?? target.targetName}：` : ""}
-                {target.lastError}
-                {target.checkedAt ? `（${formatFullDateTime(target.checkedAt)}）` : ""}
-              </span>
-            </div>
-          );
-        }
-
-        if (!hasCounts) {
+        const showWebComments = Boolean(enableWebComments && postId && target.attemptId);
+        if (!target.lastError && !hasCounts && !showWebComments) {
           return null;
         }
+        // 只为该目标构造一次 CommentsPanel 元素，并固定在同一父节点、同一子节点位置渲染，
+        // 避免错误/指标状态切换时卸载面板导致未发送草稿与回复目标丢失。
+        const commentsPanel = showWebComments ? (
+          <CommentsPanel
+            postId={postId}
+            attemptId={target.attemptId}
+            targetName={target.botName ?? target.targetName}
+            showTitle={multi}
+            canModerate={canViewDeleted}
+            snapshotAt={target.checkedAt}
+            onDelete={onDeleteComment ?? (() => undefined)}
+          />
+        ) : null;
 
         return (
           <div key={key} className="rounded-md border border-slate-100 bg-white px-2.5 py-2">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              {multi ? (
-                <span className="flex min-w-0 items-center gap-1 truncate text-[11px] font-black text-slate-600">
-                  <Share2Icon className="size-3 shrink-0 text-slate-400" />
-                  {target.botName ?? target.targetName}
+            {target.lastError ? (
+              <div className="flex gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] font-semibold leading-5 text-amber-900">
+                <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+                <span className="min-w-0 break-words">
+                  {multi ? `${target.botName ?? target.targetName}：` : ""}
+                  {target.lastError}
+                  {target.checkedAt ? `（${formatFullDateTime(target.checkedAt)}）` : ""}
                 </span>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                <QZoneMetricItem icon={EyeIcon} label="浏览" value={target.visitorCount} />
-                <QZoneMetricItem icon={HeartIcon} label="点赞" value={target.likeCount} />
-                <QZoneMetricItem icon={MessageCircleIcon} label="评论" value={target.commentCount} />
-                <QZoneMetricItem icon={Share2Icon} label="转发" value={target.forwardCount} />
               </div>
-              {target.checkedAt ? (
-                <span className="ml-auto text-[11px] font-semibold text-slate-400">更新 {formatFullDateTime(target.checkedAt)}</span>
-              ) : null}
-            </div>
-            <QZoneCommentsList comments={target.comments ?? []} moderation={moderation} canViewDeleted={canViewDeleted} attemptId={target.attemptId} />
+            ) : null}
+            {!target.lastError && hasCounts ? (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                {multi ? (
+                  <span className="flex min-w-0 items-center gap-1 truncate text-[11px] font-black text-slate-600">
+                    <Share2Icon className="size-3 shrink-0 text-slate-400" />
+                    {target.botName ?? target.targetName}
+                  </span>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                  <QZoneMetricItem icon={EyeIcon} label="浏览" value={target.visitorCount} />
+                  <QZoneMetricItem icon={HeartIcon} label="点赞" value={target.likeCount} />
+                  <QZoneMetricItem icon={MessageCircleIcon} label="评论" value={target.commentCount} />
+                  <QZoneMetricItem icon={Share2Icon} label="转发" value={target.forwardCount} />
+                </div>
+                {target.checkedAt ? (
+                  <span className="ml-auto text-[11px] font-semibold text-slate-400">更新 {formatFullDateTime(target.checkedAt)}</span>
+                ) : null}
+              </div>
+            ) : null}
+            {commentsPanel ?? (
+              !target.lastError && hasCounts ? (
+                <QZoneCommentsList comments={target.comments ?? []} moderation={moderation} canViewDeleted={canViewDeleted} attemptId={target.attemptId} />
+              ) : null
+            )}
           </div>
         );
       })}
@@ -4535,35 +4687,6 @@ function QZoneCommentsList({
           ) : null}
         </div>
       ) : null}
-    </div>
-  );
-}
-
-function QZoneCommentImages({ images, title = "评论图片" }: { images?: string[] | undefined; title?: string }) {
-  const openLightbox = useImageLightbox();
-  if (!images || images.length === 0) {
-    return null;
-  }
-  const previewImages: PostImage[] = images.map((src) => ({ url: src }));
-  return (
-    <div className="mt-1 flex flex-wrap gap-1.5">
-      {images.map((src, index) => (
-        <button
-          key={`${src}-${index}`}
-          type="button"
-          onClick={() => openLightbox(previewImages, index, title)}
-          className="block size-16 overflow-hidden rounded-md border border-slate-200 bg-slate-100 transition hover:ring-2 hover:ring-blue-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
-          aria-label={`查看${title} ${index + 1}`}
-        >
-          <img
-            src={src}
-            alt={title}
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            className="size-full object-cover"
-          />
-        </button>
-      ))}
     </div>
   );
 }

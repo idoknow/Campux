@@ -320,6 +320,10 @@ export async function mergeUserAccounts(input: {
       where: { tenantId: input.tenantId, authorId: old.id },
       data: { authorId: target.id },
     });
+    await tx.postComment.updateMany({
+      where: { tenantId: input.tenantId, authorUserId: old.id },
+      data: { authorUserId: target.id },
+    });
     // 投票有 (campaignId, voterId) unique：同样先删冲突。
     const oldVotes = await tx.campaignVote.findMany({ where: { voterId: old.id }, select: { campaignId: true } });
     if (oldVotes.length > 0) {

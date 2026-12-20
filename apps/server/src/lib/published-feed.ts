@@ -67,6 +67,8 @@ export type PublishedFeedItem = {
   manualPublishUrl?: string | null;
   /** 无 Bot 模式下管理员手动确认发布的时间（自动发布为 null）：用于判断可否退回待发布。 */
   manualPublishedAt?: string | null;
+  /** 是否存在可自动撤回的 QZone 发布记录（发布尝试带 qzoneTid / externalId）；false 表示需手动删除说说后确认。 */
+  hasPublishRecord?: boolean;
 };
 
 /**
@@ -112,6 +114,8 @@ export type SingleFeedInput = {
   /** 无 Bot 模式手动发布留痕：说说链接与确认时间。 */
   manualPublishUrl?: string | null;
   manualPublishedAt?: Date | null;
+  /** 是否存在可自动撤回的 QZone 发布记录（发布尝试带 qzoneTid / externalId）。 */
+  hasPublishRecord?: boolean;
 };
 
 export type BatchFeedInput = {
@@ -140,6 +144,7 @@ export function buildPublishedFeed(input: {
       qzoneStats: toQZonePostStats(single.metrics, { keepDeletedComments: viewerIsReviewer }),
       manualPublishUrl: single.manualPublishUrl ?? null,
       manualPublishedAt: single.manualPublishedAt?.toISOString() ?? null,
+      hasPublishRecord: single.hasPublishRecord ?? false,
     };
   });
 

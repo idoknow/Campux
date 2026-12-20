@@ -9,6 +9,7 @@ import { qzoneCookieDomain } from "../lib/bot-workflows";
 import { runWithActiveTenantLease } from "../lib/tenant-runtime-lease";
 import { decryptJson } from "../lib/secret-json";
 import type { RuntimeQueue } from "../runtime/queue";
+import { hasCommittedReconciliation } from "../runtime/comment-qzone-sync";
 import { z } from "zod";
 
 const commentParamsSchema = z.object({
@@ -18,8 +19,9 @@ const commentParamsSchema = z.object({
 
 const deleteBodySchema = z.object({
   /** 评论所属的发布记录 id：评论挂在各墙号自己的说说上，楼层号跨墙号可能重复，
-   * 必须由前端从被点击目标的评论区传入，把删除严格限定在该 attempt 内。 */
-  attemptId: z.string().min(1),
+   * 必须由前端从被点击目标的评论区传入，把删除严格限定在该 attempt 内。
+   * 原生评论（PostComment）在站内线程下可缺省，QZone 快照删除分支再强制校验。 */
+  attemptId: z.string().min(1).optional(),
 });
 
 type CommentDeleteResult = {
@@ -27,7 +29,11 @@ type CommentDeleteResult = {
   targetName: string;
   ok: boolean;
   message: string;
+  /** 仅删除了本地记录、远端空间评论仍存在（目前用于不支持网页删除的空间楼中楼回复）。 */
+  localOnly?: boolean;
 };
+
+const nativeReplyManualDeleteWarning = "站内评论已删除；空间楼中楼回复暂不支持从网页删除，请到 QQ 空间手动删除";
 
 function toCookieRecord(value: unknown) {
   const decrypted = decryptJson(value as Prisma.JsonValue);
@@ -116,9 +122,183 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
     const role = context.selectedMembership.role;
 
     const pluginConfig = await readTenantPluginConfig(prisma, tenantId);
+    const parsedBody = deleteBodySchema.safeParse(request.body ?? {});
+    if (!parsedBody.success) {
+      return reply.code(400).send({ message: "请求参数无效", results: [] satisfies CommentDeleteResult[] });
+    }
+    const body = parsedBody.data;
+
+    // 先查网页原生评论（PostComment）：命中则走原生删除分支，不受评论管理插件
+    // 其它开关约束，也不做 QZone 网络调用；未命中再走既有 QZone 快照删除分支。
+    const nativeComment = await prisma.postComment.findFirst({
+      where: { id: params.commentId, tenantId },
+      include: {
+        post: {
+          select: {
+            id: true,
+            batchItem: { select: { batchId: true } },
+          },
+        },
+      },
+    });
+    if (nativeComment) {
+      // 校验传入的 :id 稿件与该原生评论属于同一线程（同一稿件，或同属一个批次）。
+      let sameThread = nativeComment.postId === params.id;
+      if (!sameThread) {
+        const pathPost = await prisma.post.findFirst({
+          where: { id: params.id, tenantId },
+          select: { id: true, batchItem: { select: { batchId: true } } },
+        });
+        const nativeBatchId = nativeComment.post.batchItem?.batchId ?? null;
+        const pathBatchId = pathPost?.batchItem?.batchId ?? null;
+        sameThread = Boolean(pathPost && nativeBatchId && pathBatchId === nativeBatchId);
+      }
+      if (!sameThread) {
+        return reply.code(404).send({ message: "评论不存在", results: [] satisfies CommentDeleteResult[] });
+      }
+      if (!pluginConfig.webComments.enabled) {
+        return reply.code(403).send({ message: "网页评论区未开启", results: [] satisfies CommentDeleteResult[] });
+      }
+      if (nativeComment.authorUserId !== context.user.id && !hasTenantRole(role, "reviewer")) {
+        return reply.code(403).send({ message: "没有权限删除这条评论", results: [] satisfies CommentDeleteResult[] });
+      }
+
+      const attemptDisplayName = nativeComment.attemptId
+        ? (await prisma.publishAttempt.findFirst({
+            where: { id: nativeComment.attemptId, tenantId },
+            select: { publishTarget: { select: { displayName: true } } },
+          }))?.publishTarget.displayName ?? null
+        : null;
+      const nativeResult: CommentDeleteResult = {
+        targetId: nativeComment.attemptId ?? "",
+        targetName: attemptDisplayName ?? "站内评论",
+        ok: true,
+        message: "评论已删除",
+      };
+      if (nativeComment.status === "deleted") {
+        return { ok: true, results: [nativeResult] };
+      }
+
+      const nativeLease = await runWithActiveTenantLease(prisma, tenantId, async (transaction) => {
+        const fresh = await transaction.postComment.findUnique({
+          where: { id: nativeComment.id },
+          select: {
+            status: true,
+            qzoneCommentId: true,
+            qzoneSyncState: true,
+            qzoneSyncPhase: true,
+            qzoneSyncError: true,
+            syncAttempts: true,
+            replyToId: true,
+            replyToQzoneCommentId: true,
+          },
+        });
+        if (!fresh) {
+          return { outcome: "missing" as const };
+        }
+        if (fresh.status === "deleted") {
+          return { outcome: "already_deleted" as const };
+        }
+        const hasRemote = Boolean(fresh.qzoneCommentId);
+        const isNativeReply = Boolean(fresh.replyToId || fresh.replyToQzoneCommentId);
+        // 已提交对账阶段的评论可能已在空间留下评论：本地删除时保留 pending，等工作线程核对并补删。
+        const committedReconcile = hasCommittedReconciliation(fresh);
+        let nextSyncState: string | null = null;
+        let nextSyncError: string | null = null;
+        if (hasRemote) {
+          if (isNativeReply) {
+            // 楼中楼 tid 只在所属根评论下唯一，不能交给顶层评论删除接口，避免误删别的顶层评论。
+            nextSyncState = "delete_failed";
+            nextSyncError = nativeReplyManualDeleteWarning;
+          } else {
+            nextSyncState = "delete_pending";
+          }
+        } else if (fresh.qzoneSyncState === "pending" && !committedReconcile) {
+          nextSyncState = "none";
+        }
+        const qzoneDeleteQueued = hasRemote && !isNativeReply;
+        await transaction.postComment.update({
+          where: { id: nativeComment.id },
+          data: {
+            status: "deleted",
+            deletedAt: new Date(),
+            deletedById: context.user.id,
+            ...(nextSyncState
+              ? { qzoneSyncState: nextSyncState, qzoneSyncError: nextSyncError, syncAttempts: 0 }
+              : {}),
+          },
+        });
+        await writeAuditLog({
+          tenantId,
+          actorId: context.user.id,
+          action: "comment.delete",
+          targetType: "post",
+          targetId: nativeComment.postId,
+          detail: {
+            commentId: nativeComment.id,
+            native: true,
+            attemptId: nativeComment.attemptId,
+            qzoneDeleteQueued,
+            ...(hasRemote && isNativeReply ? { nativeReplyRemoteDeleteUnsupported: true } : {}),
+          },
+        }, transaction);
+        return { outcome: "deleted" as const, qzoneDeleteQueued, localOnly: hasRemote && isNativeReply };
+      });
+      if (!nativeLease.active) {
+        return reply.code(403).send({ message: "校园墙已暂停或归档", results: [] satisfies CommentDeleteResult[] });
+      }
+      if (nativeLease.value.outcome === "missing") {
+        return reply.code(404).send({ message: "评论不存在", results: [] satisfies CommentDeleteResult[] });
+      }
+      if (nativeLease.value.outcome === "already_deleted") {
+        return { ok: true, results: [nativeResult] };
+      }
+      if (nativeLease.value.localOnly) {
+        nativeResult.localOnly = true;
+        nativeResult.message = nativeReplyManualDeleteWarning;
+      }
+      if (nativeLease.value.qzoneDeleteQueued) {
+        const dedupeKey = `syncQZoneComment:${nativeComment.id}`;
+        const queued = queue.enqueueUnique({
+          name: "syncQZoneComment",
+          tenantId,
+          payload: { commentId: nativeComment.id, op: "delete" },
+          runAt: new Date(),
+        }, dedupeKey);
+        if (!queued) {
+          // 队列里可能已有同一评论的待执行 publish job：升级为 delete，避免状态检查后空跑。
+          const upgraded = queue.updateQueued(dedupeKey, {
+            payload: { commentId: nativeComment.id, op: "delete" },
+            runAt: new Date(),
+          });
+          if (!upgraded) {
+            // 原 publish job 正在处理中（仍占用去重键）：用独立键补一个删除任务，工作线程会按最新状态幂等跳过/删除。
+            const deleteKey = `${dedupeKey}:delete`;
+            const fallbackQueued = queue.enqueueUnique({
+              name: "syncQZoneComment",
+              tenantId,
+              payload: { commentId: nativeComment.id, op: "delete" },
+              runAt: new Date(),
+            }, deleteKey);
+            if (!fallbackQueued) {
+              queue.updateQueued(deleteKey, {
+                payload: { commentId: nativeComment.id, op: "delete" },
+                runAt: new Date(),
+              });
+            }
+          }
+        }
+      }
+      return { ok: true, results: [nativeResult] };
+    }
+
     if (!pluginConfig.commentManagement.enabled) {
       return reply.code(403).send({ message: "评论管理插件未启用" });
     }
+    if (!body.attemptId) {
+      return reply.code(400).send({ message: "缺少评论所属的发布记录", results: [] satisfies CommentDeleteResult[] });
+    }
+    const attemptId = body.attemptId;
 
     const isAdmin = hasTenantRole(role, "admin");
     const post = await prisma.post.findFirst({
@@ -130,6 +310,7 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
         status: true,
         batchItem: {
           select: {
+            batchId: true,
             batch: {
               select: {
                 items: {
@@ -159,19 +340,21 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
       }
     }
 
-    const body = deleteBodySchema.parse(request.body ?? {});
-
     // 评论挂在各墙号自己的说说上，楼层号跨墙号可能重复：按前端传入的
     // attemptId 定位被点击目标的发布记录，只在它范围内删除，避免遍历全部
     // 目标时把其他墙号同楼层号的评论误删。
+    const batchId = post.batchItem?.batchId ?? null;
     const attempt = await prisma.publishAttempt.findFirst({
       where: {
-        id: body.attemptId,
-        postId: post.id,
+        id: attemptId,
         tenantId,
         status: "succeeded",
         qzoneTid: { not: null },
         publishTarget: { type: "qzone", enabled: true },
+        OR: [
+          { postId: post.id },
+          ...(batchId ? [{ batchId }] : []),
+        ],
       },
       include: {
         publishTarget: {
@@ -227,6 +410,7 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
     }
 
     const wiredResult: CommentDeleteResult = { targetId: attempt.publishTargetId, targetName, ok: deleteResult.ok, message: deleteResult.message };
+    let syncedNativeCommentId: string | null = null;
 
     const leased = await runWithActiveTenantLease(prisma, tenantId, async (transaction) => {
       const verboseData = toInputJson({ previous: attempt.verbose, commentDelete: deleteResult.deleteVerbose });
@@ -236,6 +420,32 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
           data: { verbose: verboseData },
         });
         await markDeletedCommentInMetrics(transaction, attempt.id, params.commentId, actorName);
+        // 墙方从 QZone 侧删除了顶层评论：同一 attempt 内由墙号同步出去的原生**顶层**评论同步隐藏，
+        // 避免网页端仍显示这条已不存在的评论（QZone 楼中楼 tid 只在所属根下唯一，不能按 id 全局匹配回复）。
+        const syncedNativeComments = await transaction.postComment.findMany({
+          where: {
+            tenantId,
+            attemptId: attempt.id,
+            qzoneCommentId: params.commentId,
+            status: "visible",
+            replyToId: null,
+            replyToQzoneCommentId: null,
+          },
+          select: { id: true },
+        });
+        if (syncedNativeComments.length > 0) {
+          syncedNativeCommentId = syncedNativeComments[0]!.id;
+          await transaction.postComment.updateMany({
+            where: { id: { in: syncedNativeComments.map((item) => item.id) } },
+            data: {
+              status: "deleted",
+              deletedAt: new Date(),
+              deletedById: context.user.id,
+              qzoneSyncState: "deleted",
+              qzoneSyncError: null,
+            },
+          });
+        }
         await transaction.postLog.create({
           data: {
             tenantId,
@@ -297,6 +507,7 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
           commentName: storedComment?.name ?? null,
           commentContentPreview: storedComment?.contentPreview ?? null,
           deletedByAdmin: isAdmin,
+          syncedNativeCommentId,
           results: [wiredResult],
         },
       }, transaction);
