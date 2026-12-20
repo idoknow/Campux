@@ -135,6 +135,8 @@ type FollowBaselineWrite = {
   lastPushedCommentCount: number;
   /** 进程内单调序号：评论数可下降，必须按基线写入顺序判断新旧。 */
   sequence: number;
+  /** 读到该关注行与指标快照后的观测时间，仅在没有进程内序号记录时作为新旧兜底依据。 */
+  observedAt: Date;
 };
 
 /** 发送成功后基线写入失败的回调记录：与发送结果分离，下一次处理时先补齐基线避免重复发送同一批摘要。 */
@@ -143,14 +145,16 @@ let followBaselineSequence = 0;
 const latestPersistedFollowBaselineSequence = new Map<string, number>();
 
 export function isPendingFollowBaselineStale(
-  pending: { lastPushedAt: Date; sequence: number },
+  pending: { observedAt: Date; sequence: number },
   follow: { lastPushedAt: Date | null },
   latestPersistedSequence: number | undefined,
 ) {
-  if (follow.lastPushedAt && pending.lastPushedAt.getTime() < follow.lastPushedAt.getTime()) {
-    return true;
+  // 同一进程内按观测/决策顺序判断新旧：请求入口的 now 可能早于实际读到的新基线，
+  // 评论数也可能下降，因此都不能替代序号。
+  if (latestPersistedSequence !== undefined) {
+    return pending.sequence <= latestPersistedSequence;
   }
-  if (latestPersistedSequence !== undefined && pending.sequence <= latestPersistedSequence) {
+  if (follow.lastPushedAt && pending.observedAt.getTime() < follow.lastPushedAt.getTime()) {
     return true;
   }
   return false;
@@ -203,6 +207,7 @@ async function processFollowDigest(follow: FollowDigestRow, caller: CommentDiges
   const totalCommentCount = metrics.reduce((sum, metric) => sum + (metric.commentCount ?? 0), 0);
   let previous = follow.lastPushedCommentCount;
   const sequence = ++followBaselineSequence;
+  const observedAt = new Date();
 
   // 上一次已发送但基线写入失败的记录：先尝试补写基线；补写仍失败时本轮不再发送，避免重复摘要。
   // 若期间已有更新基线落库（重叠调用），丢弃过期 pending，避免覆盖更新基线造成重复通知。
@@ -231,7 +236,7 @@ async function processFollowDigest(follow: FollowDigestRow, caller: CommentDiges
   if (newCount <= 0) {
     await persistFollowBaseline(
       follow.id,
-      { lastPushedAt: now, lastPushedCommentCount: Math.max(totalCommentCount, 0), sequence },
+      { lastPushedAt: now, lastPushedCommentCount: Math.max(totalCommentCount, 0), sequence, observedAt },
       logger,
     );
     return "none";
@@ -256,7 +261,7 @@ async function processFollowDigest(follow: FollowDigestRow, caller: CommentDiges
     return "failed";
   }
 
-  const baseline: FollowBaselineWrite = { lastPushedAt: now, lastPushedCommentCount: totalCommentCount, sequence };
+  const baseline: FollowBaselineWrite = { lastPushedAt: now, lastPushedCommentCount: totalCommentCount, sequence, observedAt };
   const persisted = await persistFollowBaseline(follow.id, baseline, logger);
   if (!persisted) {
     const latestPersistedSequence = latestPersistedFollowBaselineSequence.get(follow.id);

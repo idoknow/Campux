@@ -6,11 +6,15 @@ const state = {
   failUpdatesRemaining: 0,
   sends: [] as any[],
   delivery: "delivered" as boolean | "delivered" | "unknown" | "failed",
+  onFindMany: null as null | (() => Promise<void>),
 };
 
 const prismaMock: any = {
   postFollow: {
-    findMany: async () => state.follows,
+    findMany: async () => {
+      if (state.onFindMany) await state.onFindMany();
+      return state.follows;
+    },
     update: async (args: any) => {
       state.updates.push(args);
       if (state.failUpdatesRemaining > 0) {
@@ -44,6 +48,7 @@ beforeEach(() => {
   state.failUpdatesRemaining = 0;
   state.sends = [];
   state.delivery = "delivered";
+  state.onFindMany = null;
 });
 
 function loggerStub() {
@@ -250,5 +255,49 @@ describe("followed post comment digest baseline persistence", () => {
     expect(next).toEqual({ pushed: 1, uncertain: 0 });
     expect(state.follows[0].lastPushedCommentCount).toBe(4);
     expect(String(state.sends[2]?.[2])).toContain("新增 1 条");
+  });
+
+  test("retains observed newer baseline even when request started before a newer push persisted", async () => {
+    state.follows = [followRecord("f-observed", 5)];
+    const earlierNow = new Date("2026-06-05T01:00:00.000Z");
+    const laterNow = pushSlot;
+    let signalFirstQuery!: () => void;
+    const firstQueryStarted = new Promise<void>((resolve) => {
+      signalFirstQuery = resolve;
+    });
+    let releaseFirstQuery!: () => void;
+    const firstQueryGate = new Promise<void>((resolve) => {
+      releaseFirstQuery = resolve;
+    });
+    let queryCount = 0;
+    state.onFindMany = async () => {
+      queryCount += 1;
+      if (queryCount === 1) {
+        signalFirstQuery();
+        await firstQueryGate;
+      }
+    };
+    const caller = callerStub();
+
+    const firstAttempt = pushFollowedPostCommentDigests(caller, loggerStub() as never, earlierNow);
+    await firstQueryStarted;
+
+    const later = await pushFollowedPostCommentDigests(caller, loggerStub() as never, laterNow);
+    expect(later).toEqual({ pushed: 1, uncertain: 0 });
+    expect(state.follows[0].lastPushedAt).toEqual(laterNow);
+    expect(state.follows[0].lastPushedCommentCount).toBe(5);
+
+    state.follows[0].post.qzonePostMetrics[0].commentCount = 6;
+    state.failUpdatesRemaining = 1;
+    releaseFirstQuery();
+    const firstResult = await firstAttempt;
+    expect(firstResult).toEqual({ pushed: 1, uncertain: 0 });
+    expect(state.sends).toHaveLength(2);
+    expect(state.follows[0].lastPushedCommentCount).toBe(5);
+
+    const recovery = await pushFollowedPostCommentDigests(caller, loggerStub() as never, laterNow);
+    expect(recovery).toEqual({ pushed: 0, uncertain: 0 });
+    expect(state.sends).toHaveLength(2);
+    expect(state.follows[0].lastPushedCommentCount).toBe(6);
   });
 });

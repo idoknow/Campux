@@ -523,27 +523,52 @@ const unsentDispatchMarkerClearedData = {
   syncedViaAt: null,
 };
 
-async function resetUnsentDispatchMarker(commentId: string, tenantId: string, logger: FastifyBaseLogger) {
-  try {
-    const cleared = await prisma.postComment.updateMany({
+type UnsentDispatchCleanupResult = {
+  cleared: boolean;
+  cancelled: boolean;
+};
+
+/**
+ * 原子清除从未执行 POST 的 dispatching 标记，并在同一事务里决定已本地删除评论的取消状态：
+ * 标记清除与 `qzoneSyncState: "none"` 要么同时提交、要么同时回滚，避免留下无标记的 pending 行。
+ */
+async function clearUnsentDispatchMarkerAtomically(params: {
+  commentId: string;
+  tenantId: string;
+  failureMessage?: string | null;
+}): Promise<UnsentDispatchCleanupResult> {
+  const { commentId, tenantId, failureMessage = null } = params;
+  return prisma.$transaction(async (transaction) => {
+    const fresh = await transaction.postComment.findUnique({
+      where: { id: commentId },
+      select: { status: true, qzoneSyncState: true, qzoneSyncPhase: true },
+    });
+    if (!fresh || fresh.qzoneSyncPhase !== "dispatching") {
+      return { cleared: false, cancelled: false };
+    }
+    const cancelled = fresh.qzoneSyncState === "pending" && fresh.status !== "visible";
+    const updated = await transaction.postComment.updateMany({
       where: { id: commentId, tenantId, qzoneSyncPhase: "dispatching" },
       data: {
         ...unsentDispatchMarkerClearedData,
-        qzoneSyncError: null,
+        qzoneSyncError: cancelled ? failureMessage : null,
+        ...(cancelled
+          ? { qzoneSyncState: "none", syncAttempts: 0 }
+          : {}),
       },
     });
-    if (cleared.count === 0) {
+    const cleared = updated.count > 0;
+    return { cleared, cancelled: cleared && cancelled };
+  });
+}
+
+export async function resetUnsentDispatchMarker(commentId: string, tenantId: string, logger: FastifyBaseLogger) {
+  try {
+    const result = await clearUnsentDispatchMarkerAtomically({ commentId, tenantId });
+    if (!result.cleared) {
       return false;
     }
-    // 基于最新行状态判断：已本地删除且 POST 从未执行的评论保持 none，避免恢复发布或阻塞回复通知。
-    await prisma.postComment.updateMany({
-      where: { id: commentId, tenantId, status: { not: "visible" }, qzoneSyncState: "pending" },
-      data: {
-        qzoneSyncState: "none",
-        syncAttempts: 0,
-      },
-    });
-    logger.info({ commentId }, "unsent comment qzone publish dispatch marker cleared");
+    logger.info({ commentId, cancelled: result.cancelled }, "unsent comment qzone publish dispatch marker cleared");
     return true;
   } catch (error) {
     logger.warn({ error, commentId }, "failed to clear unsent comment qzone publish dispatch marker");
@@ -551,7 +576,7 @@ async function resetUnsentDispatchMarker(commentId: string, tenantId: string, lo
   }
 }
 
-async function recordSyncFailure(params: {
+export async function recordSyncFailure(params: {
   comment: { id: string; tenantId: string; postId: string; attemptId: string | null; syncAttempts: number };
   op: SyncOp;
   message: string;
@@ -559,7 +584,7 @@ async function recordSyncFailure(params: {
   queue: RuntimeQueue;
   job: RuntimeJob;
   logger: FastifyBaseLogger;
-  /** 在同一个租约事务内清除未执行的 dispatching 标记，并从最新评论状态决定取消还是重试。 */
+  /** 清除未执行的 dispatching 标记，并从最新评论状态决定取消还是重试。 */
   clearUnsentDispatchMarker?: boolean;
 }) {
   const { comment, op, message, verbose, queue, job, logger, clearUnsentDispatchMarker = false } = params;
@@ -621,6 +646,25 @@ async function recordSyncFailure(params: {
   });
 
   if (!leased.active) {
+    if (clearUnsentDispatchMarker) {
+      // 已知未发送的清理与租约-gated 的失败记录分开：即使租户刚暂停，也要清掉 dispatching 标记，
+      // 让可见评论保持 pending 可在恢复后重新发布，已删除评论在同一事务里原子取消。
+      try {
+        const cleanup = await clearUnsentDispatchMarkerAtomically({
+          commentId: comment.id,
+          tenantId: comment.tenantId,
+          failureMessage: truncated,
+        });
+        if (cleanup.cleared) {
+          logger.info(
+            { commentId: comment.id, op, cancelled: cleanup.cancelled, error: truncated },
+            "known-unsent comment qzone dispatch marker cleared for inactive tenant",
+          );
+        }
+      } catch (error) {
+        logger.warn({ error, commentId: comment.id, op }, "failed to clear known-unsent comment qzone dispatch marker for inactive tenant");
+      }
+    }
     logger.info({ commentId: comment.id, op }, "comment qzone sync failure skipped for inactive tenant");
     return;
   }
