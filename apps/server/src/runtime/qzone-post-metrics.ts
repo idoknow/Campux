@@ -384,7 +384,8 @@ async function handleQZonePostMetricRefresh(
   }
 }
 
-async function claimQZonePostMetricRefresh(
+// 导出供并发时序单测直接驱动（认领与重发的串行化契约）。
+export async function claimQZonePostMetricRefresh(
   attempt: {
     id: string;
     tenantId: string;
@@ -399,6 +400,18 @@ async function claimQZonePostMetricRefresh(
   staleWindowMs: number = refreshFreshnessMs,
 ) {
   const staleBefore = new Date(claimedAt.getTime() - staleWindowMs);
+  // 认领与重发串行化：重发事务会清空 attempt.qzoneTid 并重置指标 checkedAt，时序上「重发先于认领」
+  // 时，仅看 checkedAt 的认领条件（null/过期）会被重置本身满足，旧线程刷新仍能认领走并把旧 tid
+  // 写回。锁住 attempt 行后校验最新状态与 tid，谁先提交谁赢：
+  // - 认领先拿到行锁：重发等锁；认领提交后重置仍会把 checkedAt 置 null，最终写入被 checkedAt
+  //   乐观锁（见刷新成功/失败写入处）拦下；
+  // - 重发先提交：这里读到的 qzoneTid 已被清空/不一致，认领直接放弃。
+  const locked = await client.$queryRaw<Array<{ qzoneTid: string | null; status: string }>>`
+    SELECT "qzoneTid", "status" FROM "PublishAttempt" WHERE "id" = ${attempt.id} FOR UPDATE`;
+  const current = locked[0] ?? null;
+  if (!current || current.status !== "succeeded" || current.qzoneTid !== qzoneTid) {
+    return false;
+  }
   const existing = attempt.qzonePostMetrics[0] ?? null;
   if (existing) {
     const claimed = await client.qZonePostMetric.updateMany({
