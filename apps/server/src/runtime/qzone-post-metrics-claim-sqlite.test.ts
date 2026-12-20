@@ -38,7 +38,7 @@ mock.module("../lib/prisma", () => ({
   prisma: {},
 }));
 
-const { claimQZonePostMetricRefresh, upsertMetricFailure } = await import("./qzone-post-metrics");
+const { claimQZonePostMetricRefresh, upsertMetricFailure, writeRefreshedMetric } = await import("./qzone-post-metrics");
 
 function makeAttempt(metrics: any[] = []) {
   return {
@@ -104,5 +104,27 @@ describe("SQLite 分支（无行锁，事务内校验最新状态）", () => {
     expect(state.updateManyCalls).toHaveLength(1);
     expect(state.updateManyCalls[0].where.checkedAt).toBe(claimedAt);
     expect(state.upsertCalls).toHaveLength(0);
+  });
+
+  test("writeRefreshedMetric：行被清理且重发已清空 tid → 不重建（SQLite 分支）", async () => {
+    state.updateManyCount = 0;
+    state.metricRow = null;
+    state.attemptRow = { qzoneTid: null, status: "succeeded" };
+    const ok = await writeRefreshedMetric(clientMock, makeAttempt(), "tid-old", claimedAt, {
+      visitorCount: 1, likeCount: 2, commentCount: 3, forwardCount: 4, comments: [], checkedAt: new Date("2026-12-20T12:05:00Z"),
+    });
+    expect(ok).toBe(false);
+    expect(state.createCalls).toHaveLength(0);
+  });
+
+  test("writeRefreshedMetric：行被清理但 attempt 正常 → 重建（SQLite 分支）", async () => {
+    state.updateManyCount = 0;
+    state.metricRow = null;
+    const ok = await writeRefreshedMetric(clientMock, makeAttempt(), "tid-old", claimedAt, {
+      visitorCount: 1, likeCount: 2, commentCount: 3, forwardCount: 4, comments: [], checkedAt: new Date("2026-12-20T12:05:00Z"),
+    });
+    expect(ok).toBe(true);
+    expect(state.createCalls).toHaveLength(1);
+    expect(state.createCalls[0].data.qzoneTid).toBe("tid-old");
   });
 });
