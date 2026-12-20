@@ -9,6 +9,7 @@ import { qzoneCookieDomain } from "../lib/bot-workflows";
 import { runWithActiveTenantLease } from "../lib/tenant-runtime-lease";
 import { decryptJson } from "../lib/secret-json";
 import type { RuntimeQueue } from "../runtime/queue";
+import { hasCommittedReconciliation } from "../runtime/comment-qzone-sync";
 import { z } from "zod";
 
 const commentParamsSchema = z.object({
@@ -28,7 +29,11 @@ type CommentDeleteResult = {
   targetName: string;
   ok: boolean;
   message: string;
+  /** 仅删除了本地记录、远端空间评论仍存在（目前用于不支持网页删除的空间楼中楼回复）。 */
+  localOnly?: boolean;
 };
+
+const nativeReplyManualDeleteWarning = "站内评论已删除；空间楼中楼回复暂不支持从网页删除，请到 QQ 空间手动删除";
 
 function toCookieRecord(value: unknown) {
   const decrypted = decryptJson(value as Prisma.JsonValue);
@@ -197,16 +202,14 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
         const hasRemote = Boolean(fresh.qzoneCommentId);
         const isNativeReply = Boolean(fresh.replyToId || fresh.replyToQzoneCommentId);
         // 已提交对账阶段的评论可能已在空间留下评论：本地删除时保留 pending，等工作线程核对并补删。
-        const committedReconcile = fresh.qzoneSyncPhase === "reconciling"
-          || fresh.qzoneSyncPhase === "dispatching"
-          || (fresh.syncAttempts > 0 && (fresh.qzoneSyncError ?? "").startsWith("已发布但无法确认"));
+        const committedReconcile = hasCommittedReconciliation(fresh);
         let nextSyncState: string | null = null;
         let nextSyncError: string | null = null;
         if (hasRemote) {
           if (isNativeReply) {
             // 楼中楼 tid 只在所属根评论下唯一，不能交给顶层评论删除接口，避免误删别的顶层评论。
             nextSyncState = "delete_failed";
-            nextSyncError = "空间楼中楼回复暂不支持从网页删除，请到 QQ 空间手动删除";
+            nextSyncError = nativeReplyManualDeleteWarning;
           } else {
             nextSyncState = "delete_pending";
           }
@@ -239,7 +242,7 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
             ...(hasRemote && isNativeReply ? { nativeReplyRemoteDeleteUnsupported: true } : {}),
           },
         }, transaction);
-        return { outcome: "deleted" as const, qzoneDeleteQueued };
+        return { outcome: "deleted" as const, qzoneDeleteQueued, localOnly: hasRemote && isNativeReply };
       });
       if (!nativeLease.active) {
         return reply.code(403).send({ message: "校园墙已暂停或归档", results: [] satisfies CommentDeleteResult[] });
@@ -249,6 +252,10 @@ export function registerCommentModerationRoutes(app: FastifyInstance, queue: Run
       }
       if (nativeLease.value.outcome === "already_deleted") {
         return { ok: true, results: [nativeResult] };
+      }
+      if (nativeLease.value.localOnly) {
+        nativeResult.localOnly = true;
+        nativeResult.message = nativeReplyManualDeleteWarning;
       }
       if (nativeLease.value.qzoneDeleteQueued) {
         const dedupeKey = `syncQZoneComment:${nativeComment.id}`;

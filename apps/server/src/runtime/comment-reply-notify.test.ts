@@ -62,6 +62,7 @@ const {
   runCommentQzoneReplyNotifyTick,
   sendCommentReplyNotification,
 } = await import("./comment-reply-notify");
+const { serializeSubmittedContentCandidates } = await import("./comment-qzone-sync");
 
 afterAll(() => {
   mock.module("../lib/prisma", () => realPrismaModule);
@@ -550,6 +551,115 @@ describe("runCommentQzoneReplyNotifyTick", () => {
     expect(second.sentMessages).toBe(1);
     expect(secondCaller.preferredCalls[0]!.message).toContain("后来的回复");
     expect(secondCaller.preferredCalls[0]!.message).not.toContain("镜像中的网页回复");
+  });
+
+  test("matches failed unresolved mirror sends by persisted text candidates without suppressing unrelated wall-bot replies", async () => {
+    state.candidates = [candidate()];
+    state.attempts = [attemptRecord()];
+    state.syncedRows = [{
+      id: "failed-mirror",
+      attemptId: "attempt-1",
+      qzoneCommentId: null,
+      replyToId: null,
+      replyToQzoneCommentId: "q1",
+      qzoneSyncState: "failed",
+      qzoneSyncPhase: "dispatching",
+      syncAttempts: 3,
+      qzoneSyncError: "已发布但无法确认空间评论 id（旧回复）",
+      qzoneSyncSubmittedContent: serializeSubmittedContentCandidates([
+        "@评论作者 的网页评论：镜像回复",
+        "评论作者(123456) 的网页评论：镜像回复",
+      ]),
+    }];
+    const c = callerStub({ preferred: true });
+    const result = await runCommentQzoneReplyNotifyTick({
+      caller: c.caller,
+      logger: loggerStub() as never,
+      fetchComments: (async () => ({
+        comments: [qzoneComment({
+          id: "q1",
+          replies: [
+            { id: "r-mirror", uin: "10001", name: "墙号", content: "@评论作者 的网页评论：镜像回复", images: [], createdAt: "2026-12-19T10:06:00Z" },
+            { id: "r-genuine", uin: "10001", name: "墙号", content: "墙号手动回复", images: [], createdAt: "2026-12-19T10:07:00Z" },
+          ],
+        })],
+        verbose: {},
+      })) as never,
+    }, new Date("2026-12-19T12:00:00Z"));
+    expect(result.sentMessages).toBe(1);
+    expect(c.preferredCalls[0]!.message).toContain("墙号手动回复");
+    expect(c.preferredCalls[0]!.message).not.toContain("镜像回复");
+    expect(state.updates[0].data.notifiedReplyIds).toEqual(["r-genuine"]);
+  });
+
+  test("does not suppress wall-bot replies for known pre-dispatch failures", async () => {
+    state.candidates = [candidate()];
+    state.attempts = [attemptRecord()];
+    state.syncedRows = [{
+      id: "known-failure",
+      attemptId: "attempt-1",
+      qzoneCommentId: null,
+      replyToId: null,
+      replyToQzoneCommentId: "q1",
+      qzoneSyncState: "failed",
+      qzoneSyncPhase: null,
+      syncAttempts: 3,
+      qzoneSyncError: "QZone 拒绝发表",
+      qzoneSyncSubmittedContent: null,
+    }];
+    const c = callerStub({ preferred: true });
+    const result = await runCommentQzoneReplyNotifyTick({
+      caller: c.caller,
+      logger: loggerStub() as never,
+      fetchComments: (async () => ({
+        comments: [qzoneComment({
+          id: "q1",
+          replies: [
+            { id: "r-genuine", uin: "10001", name: "墙号", content: "墙号手动回复", images: [], createdAt: "2026-12-19T10:07:00Z" },
+          ],
+        })],
+        verbose: {},
+      })) as never,
+    }, new Date("2026-12-19T12:00:00Z"));
+    expect(result.sentMessages).toBe(1);
+    expect(c.preferredCalls[0]!.message).toContain("墙号手动回复");
+    expect(state.updates[0].data.notifiedReplyIds).toEqual(["r-genuine"]);
+  });
+
+  test("reloads mirror state after the snapshot fetch to exclude replies mirrored mid-poll", async () => {
+    state.candidates = [candidate()];
+    state.attempts = [attemptRecord()];
+    state.syncedRows = [];
+    const c = callerStub({ preferred: true });
+    const result = await runCommentQzoneReplyNotifyTick({
+      caller: c.caller,
+      logger: loggerStub() as never,
+      fetchComments: (async () => {
+        // 拉取快照期间新建并已镜像的网页回复：本地先读时还不存在，快照拉取后才写入。
+        state.syncedRows = [{
+          id: "late-mirror",
+          attemptId: "attempt-1",
+          qzoneCommentId: "r-late-mirror",
+          replyToId: null,
+          replyToQzoneCommentId: "q1",
+          qzoneSyncState: "synced",
+        }];
+        return {
+          comments: [qzoneComment({
+            id: "q1",
+            replies: [
+              { id: "r-human", uin: "900", name: "空间路人", content: "真人回复", images: [], createdAt: "2026-12-19T10:05:00Z" },
+              { id: "r-late-mirror", uin: "10001", name: "墙号", content: "轮询期间刚镜像的回复", images: [], createdAt: "2026-12-19T10:06:00Z" },
+            ],
+          })],
+          verbose: {},
+        };
+      }) as never,
+    }, new Date("2026-12-19T12:00:00Z"));
+    expect(result.sentMessages).toBe(1);
+    expect(c.preferredCalls[0]!.message).toContain("真人回复");
+    expect(c.preferredCalls[0]!.message).not.toContain("轮询期间刚镜像的回复");
+    expect(state.updates[0].data.notifiedReplyIds).toEqual(["r-human"]);
   });
 
   test("does not send or advance baseline when there are no new replies", async () => {

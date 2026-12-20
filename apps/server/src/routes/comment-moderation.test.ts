@@ -271,6 +271,11 @@ describe("DELETE /api/posts/:id/comments/:commentId native branch", () => {
       syncAttempts: 0,
     });
     expect(state.commentUpdates[0].qzoneSyncError).toContain("楼中楼");
+    expect(response.json().results[0]).toMatchObject({
+      ok: true,
+      localOnly: true,
+    });
+    expect(response.json().results[0].message).toContain("QQ 空间手动删除");
     expect(state.enqueueCalls).toHaveLength(0);
     expect(state.updateQueuedCalls).toHaveLength(0);
     expect(state.audits.some((audit) =>

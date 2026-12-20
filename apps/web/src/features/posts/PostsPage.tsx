@@ -322,6 +322,10 @@ export function PostsPage({
   // 轮询静默刷新时始终按当前页面/筛选/关键词拉取，避免点击刷新后切页被旧闭包覆盖。
   const publishedQueryRef = useRef({ page: publishedPage, tagFilter: publishedTagFilter, keyword: publishedKeyword, limit: publishedPagination.limit });
   publishedQueryRef.current = { page: publishedPage, tagFilter: publishedTagFilter, keyword: publishedKeyword, limit: publishedPagination.limit };
+  // 前台/静默/搜索共用请求序号：只有最新请求可以写入列表，避免过期响应覆盖当前分页。
+  const publishedRequestSeqRef = useRef(0);
+  // 仅前台请求管理加载态，静默刷新不改变加载态但会使较旧的列表写入失效。
+  const publishedForegroundSeqRef = useRef(0);
   const [mineKeyword, setMineKeyword] = useState("");
   const [mineSearchPosts, setMineSearchPosts] = useState<PostItem[] | null>(null);
   const [mineSearchPagination, setMineSearchPagination] = useState<Pagination | null>(null);
@@ -1380,6 +1384,8 @@ export function PostsPage({
   }
 
   async function refreshPublishedFeed(page = publishedPage, tagFilter = publishedTagFilter) {
+    const requestSeq = ++publishedRequestSeqRef.current;
+    const foregroundSeq = ++publishedForegroundSeqRef.current;
     const params = new URLSearchParams({
       page: String(page),
       limit: String(publishedPagination.limit),
@@ -1390,17 +1396,21 @@ export function PostsPage({
     setPublishedLoading(true);
     try {
       const data = await api<{ items: PublishedFeedItem[]; pagination: Pagination }>(`/api/posts/published?${params}`);
+      if (requestSeq !== publishedRequestSeqRef.current) return;
       publishedItemsRef.current = data.items;
       setPublishedItems(data.items);
       setPublishedPagination(data.pagination);
     } finally {
-      setPublishedLoading(false);
+      if (foregroundSeq === publishedForegroundSeqRef.current) {
+        setPublishedLoading(false);
+      }
     }
   }
 
   // 指标刷新轮询专用：只静默拉取当前已发布列表（带当前筛选/关键词），不触发整页刷新加载态。
   async function refreshPublishedFeedSilently() {
     const query = publishedQueryRef.current;
+    const requestSeq = ++publishedRequestSeqRef.current;
     const params = new URLSearchParams({
       page: String(query.page),
       limit: String(query.limit),
@@ -1413,6 +1423,16 @@ export function PostsPage({
       params.set("q", keyword);
     }
     const data = await api<{ items: PublishedFeedItem[]; pagination: Pagination }>(`/api/posts/published?${params}`);
+    const currentQuery = publishedQueryRef.current;
+    if (
+      requestSeq !== publishedRequestSeqRef.current
+      || currentQuery.page !== query.page
+      || currentQuery.tagFilter !== query.tagFilter
+      || currentQuery.keyword !== query.keyword
+      || currentQuery.limit !== query.limit
+    ) {
+      return;
+    }
     publishedItemsRef.current = data.items;
     setPublishedItems(data.items);
     setPublishedPagination(data.pagination);
@@ -1703,8 +1723,9 @@ export function PostsPage({
       return false;
     }
     setBusyCommentKey(`${postId}:${commentId}`);
+    let response: { ok?: boolean; results?: Array<{ localOnly?: boolean; message?: string }> } | null = null;
     try {
-      await api(`/api/posts/${postId}/comments/${commentId}`, {
+      response = await api<{ ok?: boolean; results?: Array<{ localOnly?: boolean; message?: string }> }>(`/api/posts/${postId}/comments/${commentId}`, {
         method: "DELETE",
         ...(attemptId ? { body: JSON.stringify({ attemptId }) } : {}),
       });
@@ -1713,7 +1734,14 @@ export function PostsPage({
       setBusyCommentKey("");
       return false;
     }
-    toast.success("评论已删除。");
+    const localOnlyResult = Array.isArray(response?.results)
+      ? response.results.find((item) => item.localOnly)
+      : undefined;
+    if (localOnlyResult) {
+      toast.warning(localOnlyResult.message || "站内评论已删除；空间楼中楼回复暂不支持从网页删除，请到 QQ 空间手动删除");
+    } else {
+      toast.success("评论已删除。");
+    }
     // 删除已经成功：只做静默刷新，避免进入加载态卸载评论面板而丢失未发送草稿与回复目标。
     try {
       if (activeTab === "published") {
@@ -2063,6 +2091,8 @@ export function PostsPage({
 
   async function searchPublishedFeed(page = 1) {
     const keyword = publishedKeyword.trim();
+    const requestSeq = ++publishedRequestSeqRef.current;
+    const foregroundSeq = ++publishedForegroundSeqRef.current;
     const params = new URLSearchParams({
       page: String(page),
       limit: String(publishedPagination.limit),
@@ -2076,12 +2106,18 @@ export function PostsPage({
     setPublishedLoading(true);
     try {
       const data = await api<{ items: PublishedFeedItem[]; pagination: Pagination }>(`/api/posts/published?${params}`);
+      if (requestSeq !== publishedRequestSeqRef.current) return;
+      publishedItemsRef.current = data.items;
       setPublishedItems(data.items);
       setPublishedPagination(data.pagination);
     } catch (caught) {
-      toast.error(caught instanceof Error ? caught.message : "搜索失败");
+      if (requestSeq === publishedRequestSeqRef.current) {
+        toast.error(caught instanceof Error ? caught.message : "搜索失败");
+      }
     } finally {
-      setPublishedLoading(false);
+      if (foregroundSeq === publishedForegroundSeqRef.current) {
+        setPublishedLoading(false);
+      }
     }
   }
 

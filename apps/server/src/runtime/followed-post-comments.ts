@@ -129,6 +129,27 @@ async function filterFollowerDigestsByNotifySwitch<T extends { post: { tenantId:
 
 type FollowDigestOutcome = "pushed" | "uncertain" | "none" | "failed";
 
+type FollowBaselineWrite = {
+  lastPushedAt: Date;
+  lastPushedCommentCount: number;
+};
+
+/** 发送成功后基线写入失败的回调记录：与发送结果分离，下一次处理时先补齐基线避免重复发送同一批摘要。 */
+const pendingFollowBaselineWrites = new Map<string, FollowBaselineWrite>();
+
+async function persistFollowBaseline(followId: string, data: FollowBaselineWrite, logger: FastifyBaseLogger): Promise<boolean> {
+  try {
+    await prisma.postFollow.update({
+      where: { id: followId },
+      data,
+    });
+    return true;
+  } catch (error) {
+    logger.warn({ error, followId }, "failed to persist follow digest baseline");
+    return false;
+  }
+}
+
 /**
  * Sends (or advances the marker for) a single follow's comment digest. Shared by
  * the twice-daily scheduler and the manual single-post push endpoint so both
@@ -139,42 +160,67 @@ type FollowDigestOutcome = "pushed" | "uncertain" | "none" | "failed";
 async function processFollowDigest(follow: FollowDigestRow, caller: CommentDigestSender, logger: FastifyBaseLogger, now: Date): Promise<FollowDigestOutcome> {
   const metrics = follow.post.qzonePostMetrics;
   const totalCommentCount = metrics.reduce((sum, metric) => sum + (metric.commentCount ?? 0), 0);
-  const previous = follow.lastPushedCommentCount;
+  let previous = follow.lastPushedCommentCount;
+
+  // 上一次已发送但基线写入失败的记录：先尝试补写基线；补写仍失败时本轮不再发送，避免重复摘要。
+  const pendingBaseline = pendingFollowBaselineWrites.get(follow.id);
+  if (pendingBaseline) {
+    const flushed = await persistFollowBaseline(follow.id, pendingBaseline, logger);
+    if (!flushed) {
+      logger.warn({ followId: follow.id, postId: follow.post.id }, "pending follow digest baseline not persisted; skipping digest send");
+      return "none";
+    }
+    pendingFollowBaselineWrites.delete(follow.id);
+    previous = Math.max(previous, pendingBaseline.lastPushedCommentCount);
+  }
+
   const newCount = totalCommentCount - previous;
 
   // Nothing new since last push (or comments were deleted): just advance the
   // slot marker without messaging, so we don't recheck this follow until the
   // next slot.
   if (newCount <= 0) {
-    await prisma.postFollow.update({
-      where: { id: follow.id },
-      data: { lastPushedAt: now, lastPushedCommentCount: Math.max(totalCommentCount, 0) },
-    }).catch((error) => logger.warn({ error, followId: follow.id }, "failed to advance follow slot marker"));
+    await persistFollowBaseline(
+      follow.id,
+      { lastPushedAt: now, lastPushedCommentCount: Math.max(totalCommentCount, 0) },
+      logger,
+    );
     return "none";
   }
 
   const previews = collectCommentPreviews(metrics.map((metric) => metric.comments));
   const message = buildDigestMessage(follow.post.displayId, totalCommentCount, newCount, previews);
 
+  let delivered: boolean | "delivered" | "unknown" | "failed";
   try {
-    const delivered = await caller.sendPrivateMessageViaTenantBots(follow.post.tenantId, follow.user.qqUin, message);
-    if (delivered === true || delivered === "delivered" || delivered === "unknown") {
-      await prisma.postFollow.update({
-        where: { id: follow.id },
-        data: { lastPushedAt: now, lastPushedCommentCount: totalCommentCount },
-      });
-      if (delivered === "unknown") {
-        logger.warn({ followId: follow.id, postId: follow.post.id }, "followed post comment digest delivery uncertain; baseline advanced");
-        return "uncertain";
-      }
-      return "pushed";
-    }
-    logger.debug({ followId: follow.id, postId: follow.post.id }, "followed post comment digest not delivered, no online bot");
-    return "failed";
+    delivered = await caller.sendPrivateMessageViaTenantBots(follow.post.tenantId, follow.user.qqUin, message);
   } catch (error) {
     logger.warn({ error, followId: follow.id, postId: follow.post.id }, "followed post comment digest send failed");
     return "failed";
   }
+
+  const isDelivered = delivered === true || delivered === "delivered";
+  const isUnknown = delivered === "unknown";
+  if (!isDelivered && !isUnknown) {
+    // 明确的发送前失败/拒绝：基线不推进，下一轮仍可重新发送。
+    logger.debug({ followId: follow.id, postId: follow.post.id }, "followed post comment digest not delivered, no online bot");
+    return "failed";
+  }
+
+  const baseline: FollowBaselineWrite = { lastPushedAt: now, lastPushedCommentCount: totalCommentCount };
+  const persisted = await persistFollowBaseline(follow.id, baseline, logger);
+  if (!persisted) {
+    pendingFollowBaselineWrites.set(follow.id, baseline);
+    logger.warn(
+      { followId: follow.id, postId: follow.post.id, delivery: isUnknown ? "unknown" : "delivered" },
+      "followed post comment digest baseline write failed; delivery outcome preserved for later retry",
+    );
+  }
+  if (isUnknown) {
+    logger.warn({ followId: follow.id, postId: follow.post.id }, "followed post comment digest delivery uncertain; baseline advanced");
+    return "uncertain";
+  }
+  return "pushed";
 }
 
 export async function pushFollowedPostCommentDigests(caller: CommentDigestSender, logger: FastifyBaseLogger, now: Date = new Date()) {

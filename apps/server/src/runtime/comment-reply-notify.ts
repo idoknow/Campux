@@ -8,6 +8,7 @@ import { runWithActiveTenantLease } from "../lib/tenant-runtime-lease";
 import { tenantRuntimeRelationFilter } from "../lib/tenant-runtime";
 import type { Prisma } from "@campux/db";
 import type { RuntimeJob, RuntimeQueue } from "./queue";
+import { hasCommittedReconciliation, parseSubmittedContentCandidates } from "./comment-qzone-sync";
 
 const replyPollIntervalMs = 10 * 60 * 1000;
 const replyPollInitialDelayMs = 60 * 1000;
@@ -337,6 +338,75 @@ export function createReplyNotifyRuntimeState(): ReplyNotifyRuntimeState {
   };
 }
 
+type ReplyMirrorRow = {
+  id: string;
+  attemptId: string | null;
+  qzoneCommentId: string | null;
+  replyToId: string | null;
+  replyToQzoneCommentId: string | null;
+  qzoneSyncState: string;
+  qzoneSyncPhase: string | null;
+  syncAttempts: number;
+  qzoneSyncError: string | null;
+  qzoneSyncSubmittedContent: string | null;
+};
+
+type AttemptMirrorIndex = {
+  syncedReplyIdsByRoot: Map<string, Set<string>>;
+  mirrorStateByRoot: Map<string, { deferAllBotReplies: boolean; contents: Set<string> }>;
+};
+
+function buildAttemptMirrorIndex(rows: ReplyMirrorRow[]): AttemptMirrorIndex {
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const syncedReplyIdsByRoot = new Map<string, Set<string>>();
+  const mirrorStateByRoot = new Map<string, { deferAllBotReplies: boolean; contents: Set<string> }>();
+  const resolveRoot = (row: ReplyMirrorRow): string | null => {
+    let current: ReplyMirrorRow | undefined = row;
+    const seen = new Set<string>();
+    while (current) {
+      if (current.replyToQzoneCommentId) return current.replyToQzoneCommentId;
+      if (!current.replyToId) return current.qzoneCommentId;
+      if (seen.has(current.id)) return null;
+      seen.add(current.id);
+      current = byId.get(current.replyToId);
+    }
+    return null;
+  };
+  for (const row of rows) {
+    const isReply = Boolean(row.replyToId || row.replyToQzoneCommentId);
+    if (row.qzoneCommentId) {
+      if (!isReply) continue;
+      const rootId = resolveRoot(row);
+      if (!rootId) continue;
+      const set = syncedReplyIdsByRoot.get(rootId) ?? new Set<string>();
+      set.add(row.qzoneCommentId);
+      syncedReplyIdsByRoot.set(rootId, set);
+      continue;
+    }
+    const committed = hasCommittedReconciliation({
+      qzoneSyncPhase: row.qzoneSyncPhase ?? null,
+      syncAttempts: row.syncAttempts ?? 0,
+      qzoneSyncError: row.qzoneSyncError ?? null,
+    });
+    const pendingBeforeDispatch = row.qzoneSyncState === "pending" && !committed;
+    // 仍未派发或已派发/对账中的网页回复都可能是空间里的墙号镜像；
+    // 明确的发送前失败（无派发/对账标记）不再抑制真实墙号回复。
+    if (!committed && !pendingBeforeDispatch) continue;
+    const rootId = resolveRoot(row);
+    if (!rootId) continue;
+    const entry = mirrorStateByRoot.get(rootId) ?? { deferAllBotReplies: false, contents: new Set<string>() };
+    const contents = parseSubmittedContentCandidates(row.qzoneSyncSubmittedContent ?? null);
+    if (contents.length > 0) {
+      for (const content of contents) entry.contents.add(content);
+    } else {
+      // 旧数据缺少提交文案候选时只能保守暂缓该根下墙号回复；有待核对文案时只抑制匹配的镜像。
+      entry.deferAllBotReplies = true;
+    }
+    mirrorStateByRoot.set(rootId, entry);
+  }
+  return { syncedReplyIdsByRoot, mirrorStateByRoot };
+}
+
 export async function runCommentQzoneReplyNotifyTick(
   deps: CommentReplyNotifySchedulerDeps,
   now: Date = new Date(),
@@ -406,70 +476,6 @@ export async function runCommentQzoneReplyNotifyTick(
     },
   });
   const attemptById = new Map(attempts.map((attempt) => [attempt.id, attempt]));
-
-  // 每个 attempt 下按「QZone 顶层根评论」分组记录墙号替网页用户发出的楼中楼 tid：
-  // 回复 tid 只在所属根下唯一，不能跨根或与顶层评论 id 混用同一集合。
-  const syncedRows = await prisma.postComment.findMany({
-    where: {
-      attemptId: { in: attemptIds },
-    },
-    select: {
-      id: true,
-      attemptId: true,
-      qzoneCommentId: true,
-      replyToId: true,
-      replyToQzoneCommentId: true,
-      qzoneSyncState: true,
-    },
-  });
-  const rowsByAttempt = new Map<string, typeof syncedRows>();
-  for (const row of syncedRows) {
-    if (!row.attemptId) continue;
-    const rows = rowsByAttempt.get(row.attemptId) ?? [];
-    rows.push(row);
-    rowsByAttempt.set(row.attemptId, rows);
-  }
-  const resolveRootQzoneId = (
-    row: { id: string; qzoneCommentId: string | null; replyToId: string | null; replyToQzoneCommentId: string | null },
-    byId: Map<string, typeof syncedRows[number]>,
-  ): string | null => {
-    let current: typeof row | undefined = row;
-    const seen = new Set<string>();
-    while (current) {
-      if (current.replyToQzoneCommentId) return current.replyToQzoneCommentId;
-      if (!current.replyToId) return current.qzoneCommentId;
-      if (seen.has(current.id)) return null;
-      seen.add(current.id);
-      current = byId.get(current.replyToId);
-    }
-    return null;
-  };
-  const syncedReplyIdsByAttempt = new Map<string, Map<string, Set<string>>>();
-  // 正在同步中的网页回复在快照里可能已出现墙号镜像，但尚未写回 qzoneCommentId：
-  // 先记录这些根评论，轮询时暂缓通知墙号发出的歧义回复，等核对完成后再按真实 id 过滤。
-  const pendingMirrorRootsByAttempt = new Map<string, Set<string>>();
-  for (const [attemptId, rows] of rowsByAttempt) {
-    const byId = new Map(rows.map((row) => [row.id, row]));
-    const byRoot = new Map<string, Set<string>>();
-    const pendingMirrorRoots = new Set<string>();
-    for (const row of rows) {
-      if (!row.qzoneCommentId) {
-        if (row.qzoneSyncState === "pending" && (row.replyToId || row.replyToQzoneCommentId)) {
-          const rootId = resolveRootQzoneId(row, byId);
-          if (rootId) pendingMirrorRoots.add(rootId);
-        }
-        continue;
-      }
-      if (!row.replyToId && !row.replyToQzoneCommentId) continue;
-      const rootId = resolveRootQzoneId(row, byId);
-      if (!rootId) continue;
-      const set = byRoot.get(rootId) ?? new Set<string>();
-      set.add(row.qzoneCommentId);
-      byRoot.set(rootId, set);
-    }
-    syncedReplyIdsByAttempt.set(attemptId, byRoot);
-    pendingMirrorRootsByAttempt.set(attemptId, pendingMirrorRoots);
-  }
 
   const groups = new Map<string, typeof syncCandidates>();
   for (const candidate of syncCandidates) {
@@ -555,16 +561,41 @@ export async function runCommentQzoneReplyNotifyTick(
       continue;
     }
 
+    let mirrorIndex: AttemptMirrorIndex;
+    try {
+      // 快照拉取后再读取本地镜像状态：覆盖拉取期间刚创建并开始/完成镜像的网页回复。
+      const mirrorRows = await prisma.postComment.findMany({
+        where: { attemptId },
+        select: {
+          id: true,
+          attemptId: true,
+          qzoneCommentId: true,
+          replyToId: true,
+          replyToQzoneCommentId: true,
+          qzoneSyncState: true,
+          qzoneSyncPhase: true,
+          syncAttempts: true,
+          qzoneSyncError: true,
+          qzoneSyncSubmittedContent: true,
+        },
+      });
+      mirrorIndex = buildAttemptMirrorIndex(mirrorRows);
+    } catch (error) {
+      deps.logger.warn({ error, attemptId }, "failed to reload comment mirror state after snapshot fetch; skipping notifications");
+      continue;
+    }
+
     for (const candidate of group) {
-      const syncedReplyIds = candidate.qzoneCommentId
-        ? syncedReplyIdsByAttempt.get(attemptId)?.get(candidate.qzoneCommentId) ?? new Set<string>()
+      const rootQzoneId = candidate.qzoneCommentId ?? null;
+      const syncedReplyIds = rootQzoneId
+        ? mirrorIndex.syncedReplyIdsByRoot.get(rootQzoneId) ?? new Set<string>()
         : new Set<string>();
-      const hasPendingMirror = Boolean(
-        candidate.qzoneCommentId && pendingMirrorRootsByAttempt.get(attemptId)?.has(candidate.qzoneCommentId),
-      );
-      const newReplies = collectNewReplies(candidate, snapshot, syncedReplyIds).filter((reply) => (
-        !(hasPendingMirror && reply.uin === botQqUin)
-      ));
+      const mirrorState = rootQzoneId ? mirrorIndex.mirrorStateByRoot.get(rootQzoneId) : undefined;
+      const newReplies = collectNewReplies(candidate, snapshot, syncedReplyIds).filter((reply) => {
+        if (reply.uin !== botQqUin || !mirrorState) return true;
+        if (mirrorState.deferAllBotReplies) return false;
+        return !mirrorState.contents.has(reply.content);
+      });
       if (newReplies.length === 0) {
         continue;
       }

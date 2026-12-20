@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import type { QZoneComment } from "@campux/integrations";
-import { buildQZoneSyncPlan, findPublishedCommentInSnapshot } from "./comment-qzone-sync";
+import {
+  buildQZoneSyncPlan,
+  findPublishedCommentInSnapshot,
+  parseStoredSubmittedContent,
+  parseSubmittedContentCandidates,
+  serializeSubmittedContentCandidates,
+} from "./comment-qzone-sync";
 
 function comment(partial: Partial<QZoneComment> & { id: string }): QZoneComment {
   return {
@@ -140,6 +146,48 @@ describe("buildQZoneSyncPlan", () => {
     }).kind).toBe("unsupported");
   });
 
+  test("keeps dispatched reply reconciliation usable after parent comment was deleted locally", () => {
+    const plan = buildQZoneSyncPlan({
+      content: "回复内容",
+      author: { displayName: "作者B", qqUin: "222222" },
+      replyToId: "parent-1",
+      replyTo: {
+        status: "deleted",
+        qzoneSyncState: "delete_pending",
+        qzoneCommentId: "q-parent",
+        author: { displayName: "作者A", qqUin: "111111" },
+      },
+      allowUnavailableParent: true,
+      replyToRoot: { qzoneRootId: "q-root", authorQqUin: "10001" },
+    });
+    expect(plan).toEqual({
+      kind: "publish",
+      mode: "reply",
+      replyToCommentId: "q-root",
+      replyToCommentUin: "10001",
+      atUin: "111111",
+      content: "@作者A 的评论收到回复（作者B）：回复内容",
+      fallbackContent: "作者B(222222) 回复 作者A(111111) 的评论：回复内容",
+    });
+  });
+
+  test("requires qzone parent id even when parent availability is relaxed", () => {
+    const plan = buildQZoneSyncPlan({
+      content: "回复内容",
+      author: { displayName: "作者B", qqUin: "222222" },
+      replyToId: "parent-1",
+      replyTo: {
+        status: "deleted",
+        qzoneSyncState: "none",
+        qzoneCommentId: null,
+        author: { displayName: "作者A", qqUin: "111111" },
+      },
+      allowUnavailableParent: true,
+      replyToRoot: { qzoneRootId: "q-root", authorQqUin: "10001" },
+    });
+    expect(plan).toEqual({ kind: "unsupported", reason: "父评论尚未同步到空间" });
+  });
+
   test("builds reply to QZone native comment using snapshot author", () => {
     const plan = buildQZoneSyncPlan({
       content: "网页回复",
@@ -191,6 +239,26 @@ describe("buildQZoneSyncPlan", () => {
       ...base,
       replyToQzoneComment: { id: "q-native", authorName: "空间路人", authorQqUin: "" },
     })).toEqual({ kind: "unsupported", reason: "回复的空间评论缺少作者信息" });
+  });
+});
+
+describe("submitted content candidates", () => {
+  test("round-trips mention and fallback text candidates without treating them as a single content", () => {
+    const stored = serializeSubmittedContentCandidates(["@旧昵称 的网页评论：你好", "旧昵称(123456) 的网页评论：你好"]);
+    const parsed = parseStoredSubmittedContent(stored);
+    expect(parsed.singleContent).toBeNull();
+    expect(parsed.candidates).toEqual(["@旧昵称 的网页评论：你好", "旧昵称(123456) 的网页评论：你好"]);
+    expect(parseSubmittedContentCandidates(stored)).toEqual(parsed.candidates);
+  });
+
+  test("deduplicates repeated candidates and keeps legacy single content readable", () => {
+    expect(parseSubmittedContentCandidates(serializeSubmittedContentCandidates(["same", "same"]))).toEqual(["same"]);
+    expect(parseStoredSubmittedContent("普通评论内容")).toEqual({
+      candidates: [],
+      singleContent: "普通评论内容",
+    });
+    expect(parseStoredSubmittedContent(null)).toEqual({ candidates: [], singleContent: null });
+    expect(parseSubmittedContentCandidates("[not-json")).toEqual(["[not-json"]);
   });
 });
 
