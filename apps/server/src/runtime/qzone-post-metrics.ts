@@ -439,6 +439,12 @@ async function upsertMetricFailure(
   verbose?: Prisma.InputJsonValue,
   client: Prisma.TransactionClient | typeof prisma = prisma,
 ) {
+  const existingMetric = await client.qZonePostMetric.findUnique({
+    where: { publishAttemptId: attempt.id },
+    select: { qzoneTid: true },
+  });
+  // 重新发布后 refresh 失败会把新 tid 写回旧指标行；旧 tid 的计数与评论快照不能继续挂在新说说上。
+  const resetStaleSnapshot = Boolean(existingMetric && existingMetric.qzoneTid !== qzoneTid);
   await client.qZonePostMetric.upsert({
     where: {
       publishAttemptId: attempt.id,
@@ -458,6 +464,15 @@ async function upsertMetricFailure(
       publishTargetId: attempt.publishTargetId,
       botAccountId: attempt.publishTarget.botAccountId,
       qzoneTid,
+      ...(resetStaleSnapshot
+        ? {
+            visitorCount: null,
+            likeCount: null,
+            commentCount: null,
+            forwardCount: null,
+            comments: JsonNull,
+          }
+        : {}),
       lastError,
       lastVerbose: verbose ?? JsonNull,
       checkedAt: new Date(),

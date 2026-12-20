@@ -353,6 +353,25 @@ describe("buildPublishedFeed", () => {
     expect(metrics.map((item) => item.publishAttempt?.id)).toEqual(["attempt-a"]);
   });
 
+  test("withAttemptFallbackMetrics：重发后的成功记录缺少 qzoneTid 时隐藏旧指标", () => {
+    const oldMetric = makeMetric({
+      qzoneTid: "tid-old",
+      publishAttempt: {
+        id: "attempt-a",
+        publishTarget: { displayName: "墙A", botAccount: { displayName: "墙号A", qqUin: BigInt(20001) } },
+      },
+    });
+    const metrics = withAttemptFallbackMetrics([oldMetric], [
+      {
+        id: "attempt-a",
+        status: "succeeded",
+        qzoneTid: null,
+        publishTarget: { type: "qzone", enabled: true, displayName: "墙A", botAccount: { displayName: "墙号A", qqUin: BigInt(20001) } },
+      },
+    ]);
+    expect(metrics).toEqual([]);
+  });
+
   test("withAttemptFallbackMetrics：某墙号发布失败期间隐藏其评论区（含残留指标），发布成功后恢复", () => {
     const metricA = makeMetric({
       qzoneTid: "tid-a",

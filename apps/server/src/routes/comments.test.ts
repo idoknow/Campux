@@ -46,6 +46,8 @@ const prismaMock: any = {
       const matches = (attempt: any) => {
         if (args.where.id && attempt.id !== args.where.id) return false;
         if (args.where.status && attempt.status !== args.where.status) return false;
+        if (args.where.postId && attempt.postId !== args.where.postId) return false;
+        if (args.where.batchId !== undefined && attempt.batchId !== args.where.batchId) return false;
         if (args.where.qzoneTid?.not === null && !attempt.qzoneTid) return false;
         if (args.where.publishTarget?.type && attempt.publishTarget?.type !== args.where.publishTarget.type) return false;
         if (args.where.publishTarget?.enabled === true && attempt.publishTarget?.enabled !== true) return false;
@@ -326,6 +328,35 @@ describe("GET /api/posts/:postId/comments", () => {
     expect(body.thread.qzoneTid).toBe("tid-new");
     expect(body.thread.qzoneCommentsCheckedAt).toBeNull();
     expect(body.items).toEqual([]);
+  });
+
+  test("ignores old single-post QZone attempts when resolving a batched post without attemptId", async () => {
+    state.post = {
+      id: postId,
+      displayId: 15,
+      authorId: "post-author",
+      status: "published",
+      batchItem: {
+        batchId: "batch-1",
+        batch: { items: [{ post: { authorId: "post-author" } }] },
+      },
+    };
+    state.attempts = [{
+      id: "attempt-old-single",
+      postId,
+      batchId: null,
+      status: "succeeded",
+      qzoneTid: "tid-old",
+      publishTarget: { displayName: "一墙", type: "qzone", enabled: true },
+    }];
+    const getResponse = await app.inject({
+      method: "GET",
+      url: `/api/posts/${postId}/comments`,
+    });
+    expect(getResponse.statusCode).toBe(200);
+    const body = getResponse.json();
+    expect(body.thread.attemptId).toBeNull();
+    expect(body.thread.anchorPostId).toBe(postId);
   });
 
   test("returns deleted items for reviewers and allows site thread without attemptId", async () => {

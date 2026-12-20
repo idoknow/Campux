@@ -213,8 +213,8 @@ export function withAttemptFallbackMetrics(
     if (attempt && (attempt.publishTarget?.type !== "qzone" || attempt.publishTarget?.enabled !== true)) {
       return false;
     }
-    // 发布记录重新发布成功后会拿到新的 qzoneTid；旧指标属于旧说说，不能继续展示旧评论区。
-    if (attempt?.qzoneTid && metric.qzoneTid !== attempt.qzoneTid) {
+    // 发布记录重新发布成功后会拿到新的 qzoneTid（也可能为空）；旧指标属于旧说说，不能继续展示旧评论区。
+    if (attempt && metric.qzoneTid !== attempt.qzoneTid) {
       return false;
     }
     return true;
