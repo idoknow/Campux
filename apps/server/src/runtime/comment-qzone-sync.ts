@@ -104,6 +104,55 @@ export function parseSubmittedContentCandidates(value: string | null | undefined
   return parsed.singleContent ? [parsed.singleContent] : parsed.candidates;
 }
 
+export type PreSnapshotStagePayload = {
+  planIdentity: string;
+  excludedIds: string[];
+};
+
+function preSnapshotPlanIdentity(plan: Extract<QZoneSyncPlan, { kind: "publish" }>) {
+  return JSON.stringify({
+    mode: plan.mode,
+    replyToCommentId: plan.replyToCommentId,
+    replyToCommentUin: plan.replyToCommentUin,
+    atUin: plan.atUin,
+    content: plan.content,
+    fallbackContent: plan.fallbackContent,
+  });
+}
+
+export function buildPreSnapshotStagePayload(
+  plan: Extract<QZoneSyncPlan, { kind: "publish" }>,
+  excludedIds: string[],
+): PreSnapshotStagePayload {
+  return {
+    planIdentity: preSnapshotPlanIdentity(plan),
+    excludedIds: Array.from(new Set(excludedIds)),
+  };
+}
+
+export function parsePreSnapshotStagePayload(value: unknown): PreSnapshotStagePayload | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    // 旧版本暂存只保存排除列表，缺少文案/回复目标身份，无法确认仍与新 plan 匹配：丢弃后重做 preflight。
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.planIdentity !== "string" || record.planIdentity.length === 0) {
+    return null;
+  }
+  if (!Array.isArray(record.excludedIds)) {
+    return null;
+  }
+  const excludedIds = record.excludedIds.filter((item): item is string => typeof item === "string");
+  return { planIdentity: record.planIdentity, excludedIds };
+}
+
+export function isPreSnapshotStageReusable(
+  staged: PreSnapshotStagePayload | null,
+  plan: Extract<QZoneSyncPlan, { kind: "publish" }>,
+) {
+  return staged !== null && staged.planIdentity === preSnapshotPlanIdentity(plan);
+}
+
 export function hasCommittedReconciliation(comment: {
   qzoneSyncPhase: string | null;
   syncAttempts: number;
@@ -466,27 +515,32 @@ async function persistTerminalState(params: {
   return leased.active;
 }
 
+const unsentDispatchMarkerClearedData = {
+  qzoneSyncPhase: null,
+  qzoneSyncSubmittedContent: null,
+  qzoneSyncExcludedIds: DbNull,
+  qzoneSyncResolvedId: null,
+  syncedViaAt: null,
+};
+
 async function resetUnsentDispatchMarker(commentId: string, tenantId: string, logger: FastifyBaseLogger) {
   try {
-    const fresh = await prisma.postComment.findUnique({
-      where: { id: commentId },
-      select: { status: true, qzoneSyncState: true, qzoneSyncPhase: true },
-    });
-    if (!fresh || fresh.qzoneSyncPhase !== "dispatching") {
-      return false;
-    }
-    await prisma.postComment.updateMany({
+    const cleared = await prisma.postComment.updateMany({
       where: { id: commentId, tenantId, qzoneSyncPhase: "dispatching" },
       data: {
-        qzoneSyncPhase: null,
-        qzoneSyncSubmittedContent: null,
-        qzoneSyncExcludedIds: DbNull,
-        qzoneSyncResolvedId: null,
-        syncedViaAt: null,
+        ...unsentDispatchMarkerClearedData,
         qzoneSyncError: null,
-        ...(fresh.qzoneSyncState === "pending" && fresh.status !== "visible"
-          ? { qzoneSyncState: "none", syncAttempts: 0 }
-          : {}),
+      },
+    });
+    if (cleared.count === 0) {
+      return false;
+    }
+    // 基于最新行状态判断：已本地删除且 POST 从未执行的评论保持 none，避免恢复发布或阻塞回复通知。
+    await prisma.postComment.updateMany({
+      where: { id: commentId, tenantId, status: { not: "visible" }, qzoneSyncState: "pending" },
+      data: {
+        qzoneSyncState: "none",
+        syncAttempts: 0,
       },
     });
     logger.info({ commentId }, "unsent comment qzone publish dispatch marker cleared");
@@ -505,14 +559,34 @@ async function recordSyncFailure(params: {
   queue: RuntimeQueue;
   job: RuntimeJob;
   logger: FastifyBaseLogger;
+  /** 在同一个租约事务内清除未执行的 dispatching 标记，并从最新评论状态决定取消还是重试。 */
+  clearUnsentDispatchMarker?: boolean;
 }) {
-  const { comment, op, message, verbose, queue, job, logger } = params;
+  const { comment, op, message, verbose, queue, job, logger, clearUnsentDispatchMarker = false } = params;
   const truncated = message.slice(0, 500);
   const leased = await runWithActiveTenantLease(prisma, comment.tenantId, async (transaction) => {
     const fresh = await transaction.postComment.findUnique({
       where: { id: comment.id },
-      select: { syncAttempts: true },
+      select: { syncAttempts: true, status: true, qzoneSyncState: true, qzoneSyncPhase: true },
     });
+    const clearMarker = clearUnsentDispatchMarker && fresh?.qzoneSyncPhase === "dispatching";
+    const cancelledUnsentPublish = op === "publish"
+      && (
+        (clearMarker && fresh?.qzoneSyncState === "pending" && fresh?.status !== "visible")
+        || (fresh?.status !== "visible" && fresh?.qzoneSyncState === "none")
+      );
+    if (cancelledUnsentPublish) {
+      await transaction.postComment.update({
+        where: { id: comment.id },
+        data: {
+          ...(clearMarker ? unsentDispatchMarkerClearedData : {}),
+          qzoneSyncState: "none",
+          qzoneSyncError: truncated,
+          syncAttempts: 0,
+        },
+      });
+      return { attempts: 0, exhausted: false, cancelled: true };
+    }
     const attempts = (fresh?.syncAttempts ?? comment.syncAttempts) + 1;
     const exhausted = attempts >= maxSyncAttempts;
     const nextState = op === "publish"
@@ -521,6 +595,7 @@ async function recordSyncFailure(params: {
     await transaction.postComment.update({
       where: { id: comment.id },
       data: {
+        ...(clearMarker ? unsentDispatchMarkerClearedData : {}),
         qzoneSyncState: nextState,
         qzoneSyncError: truncated,
         syncAttempts: attempts,
@@ -542,11 +617,15 @@ async function recordSyncFailure(params: {
         },
       }, transaction);
     }
-    return { attempts, exhausted };
+    return { attempts, exhausted, cancelled: false };
   });
 
   if (!leased.active) {
     logger.info({ commentId: comment.id, op }, "comment qzone sync failure skipped for inactive tenant");
+    return;
+  }
+  if (leased.value.cancelled) {
+    logger.info({ commentId: comment.id, op, error: truncated }, "comment qzone sync failure kept cancelled state");
     return;
   }
   if (!leased.value.exhausted) {
@@ -1109,9 +1188,14 @@ async function handleCommentQZoneSync(
       }
     } else {
       // 发布前先取快照，记录已存在的同文案评论 id，避免 POST 后新评论尚未入快照时把旧评论误认成新评论。
-      // 预快照完成后先暂存排除列表并让出队列，待 per-bot 间隔满足后再写派发标记并 POST。
-      const stagedPreSnapshot = job.payload[preSnapshotStagePayloadKey];
-      if (stagedPreSnapshot === undefined) {
+      // 预快照完成后先暂存 plan 身份与排除列表并让出队列，待 per-bot 间隔满足后再写派发标记并 POST；
+      // 若延后期间文案/回复目标因昵称等变化，旧排除列表不再适用，需要重新做 preflight。
+      const stagedPreSnapshot = parsePreSnapshotStagePayload(job.payload[preSnapshotStagePayloadKey]);
+      if (stagedPreSnapshot === null || !isPreSnapshotStageReusable(stagedPreSnapshot, plan)) {
+        if (job.payload[preSnapshotStagePayloadKey] !== undefined) {
+          delete job.payload[preSnapshotStagePayloadKey];
+          logger.info({ commentId, op, botAccountId }, "comment qzone sync discarded stale pre-publish snapshot stage");
+        }
         if (deferForBotSpacing({ job, queue, dispatchState, logger, meta: { commentId, op, botAccountId, phase: "preSnapshot" } })) {
           return;
         }
@@ -1137,7 +1221,7 @@ async function handleCommentQZoneSync(
           contents: [plan.content, plan.fallbackContent],
           replyToCommentId: plan.mode === "reply" ? plan.replyToCommentId : null,
         }));
-        job.payload[preSnapshotStagePayloadKey] = preexistingExcludedIds;
+        job.payload[preSnapshotStagePayloadKey] = buildPreSnapshotStagePayload(plan, preexistingExcludedIds);
         const nextSlot = dispatchState.lastStartedAt !== null
           ? dispatchState.lastStartedAt + perBotSpacingMs
           : Date.now();
@@ -1145,7 +1229,7 @@ async function handleCommentQZoneSync(
         logger.debug({ commentId, op, botAccountId, nextCallAt: new Date(Math.max(Date.now(), nextSlot)) }, "comment qzone sync pre-publish snapshot staged; publish deferred for per-bot spacing");
         return;
       }
-      preexistingExcludedIds = parseStringArray(stagedPreSnapshot);
+      preexistingExcludedIds = stagedPreSnapshot.excludedIds;
       if (deferForBotSpacing({ job, queue, dispatchState, logger, meta: { commentId, op, botAccountId, phase: "publish" } })) {
         return;
       }
@@ -1266,10 +1350,6 @@ async function handleCommentQZoneSync(
         }
         published = dispatch.value.published;
       } catch (error) {
-        if (!dispatchCallbackRan) {
-          // 发布回调未运行即因数据库/租约错误退出：POST 未发出，清除标记避免恢复后只做无结果对账。
-          await resetUnsentDispatchMarker(comment.id, comment.tenantId, logger);
-        }
         await recordSyncFailure({
           comment,
           op,
@@ -1278,6 +1358,9 @@ async function handleCommentQZoneSync(
           queue,
           job,
           logger,
+          // 发布回调未运行即因数据库/租约错误退出：POST 未发出，需在同一事务里清除标记；
+          // 最新行若已本地删除则保持 none，可见评论继续按失败重试。
+          clearUnsentDispatchMarker: !dispatchCallbackRan,
         });
         return;
       }

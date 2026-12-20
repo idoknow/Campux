@@ -105,6 +105,7 @@ const followDigestInclude = {
 
 type FollowDigestRow = {
   id: string;
+  lastPushedAt: Date | null;
   lastPushedCommentCount: number;
   user: { qqUin: bigint };
   post: {
@@ -132,17 +133,57 @@ type FollowDigestOutcome = "pushed" | "uncertain" | "none" | "failed";
 type FollowBaselineWrite = {
   lastPushedAt: Date;
   lastPushedCommentCount: number;
+  /** 进程内单调序号：评论数可下降，必须按基线写入顺序判断新旧。 */
+  sequence: number;
 };
 
 /** 发送成功后基线写入失败的回调记录：与发送结果分离，下一次处理时先补齐基线避免重复发送同一批摘要。 */
 const pendingFollowBaselineWrites = new Map<string, FollowBaselineWrite>();
+let followBaselineSequence = 0;
+const latestPersistedFollowBaselineSequence = new Map<string, number>();
+
+export function isPendingFollowBaselineStale(
+  pending: { lastPushedAt: Date; sequence: number },
+  follow: { lastPushedAt: Date | null },
+  latestPersistedSequence: number | undefined,
+) {
+  if (follow.lastPushedAt && pending.lastPushedAt.getTime() < follow.lastPushedAt.getTime()) {
+    return true;
+  }
+  if (latestPersistedSequence !== undefined && pending.sequence <= latestPersistedSequence) {
+    return true;
+  }
+  return false;
+}
 
 async function persistFollowBaseline(followId: string, data: FollowBaselineWrite, logger: FastifyBaseLogger): Promise<boolean> {
   try {
+    const latestSequence = latestPersistedFollowBaselineSequence.get(followId);
+    if (latestSequence !== undefined && data.sequence < latestSequence) {
+      logger.warn(
+        { followId, sequence: data.sequence, latestSequence },
+        "skipped stale follow digest baseline write",
+      );
+      const pending = pendingFollowBaselineWrites.get(followId);
+      if (pending && pending.sequence <= data.sequence) {
+        pendingFollowBaselineWrites.delete(followId);
+      }
+      return true;
+    }
     await prisma.postFollow.update({
       where: { id: followId },
-      data,
+      data: {
+        lastPushedAt: data.lastPushedAt,
+        lastPushedCommentCount: data.lastPushedCommentCount,
+      },
     });
+    if (latestSequence === undefined || data.sequence > latestSequence) {
+      latestPersistedFollowBaselineSequence.set(followId, data.sequence);
+    }
+    const pending = pendingFollowBaselineWrites.get(followId);
+    if (pending && pending.sequence <= data.sequence) {
+      pendingFollowBaselineWrites.delete(followId);
+    }
     return true;
   } catch (error) {
     logger.warn({ error, followId }, "failed to persist follow digest baseline");
@@ -161,17 +202,25 @@ async function processFollowDigest(follow: FollowDigestRow, caller: CommentDiges
   const metrics = follow.post.qzonePostMetrics;
   const totalCommentCount = metrics.reduce((sum, metric) => sum + (metric.commentCount ?? 0), 0);
   let previous = follow.lastPushedCommentCount;
+  const sequence = ++followBaselineSequence;
 
   // 上一次已发送但基线写入失败的记录：先尝试补写基线；补写仍失败时本轮不再发送，避免重复摘要。
+  // 若期间已有更新基线落库（重叠调用），丢弃过期 pending，避免覆盖更新基线造成重复通知。
   const pendingBaseline = pendingFollowBaselineWrites.get(follow.id);
   if (pendingBaseline) {
-    const flushed = await persistFollowBaseline(follow.id, pendingBaseline, logger);
-    if (!flushed) {
-      logger.warn({ followId: follow.id, postId: follow.post.id }, "pending follow digest baseline not persisted; skipping digest send");
-      return "none";
+    const latestPersistedSequence = latestPersistedFollowBaselineSequence.get(follow.id);
+    if (isPendingFollowBaselineStale(pendingBaseline, follow, latestPersistedSequence)) {
+      pendingFollowBaselineWrites.delete(follow.id);
+      logger.warn({ followId: follow.id, postId: follow.post.id }, "discarded stale pending follow digest baseline");
+    } else {
+      const flushed = await persistFollowBaseline(follow.id, pendingBaseline, logger);
+      if (!flushed) {
+        logger.warn({ followId: follow.id, postId: follow.post.id }, "pending follow digest baseline not persisted; skipping digest send");
+        return "none";
+      }
+      pendingFollowBaselineWrites.delete(follow.id);
+      previous = Math.max(previous, pendingBaseline.lastPushedCommentCount);
     }
-    pendingFollowBaselineWrites.delete(follow.id);
-    previous = Math.max(previous, pendingBaseline.lastPushedCommentCount);
   }
 
   const newCount = totalCommentCount - previous;
@@ -182,7 +231,7 @@ async function processFollowDigest(follow: FollowDigestRow, caller: CommentDiges
   if (newCount <= 0) {
     await persistFollowBaseline(
       follow.id,
-      { lastPushedAt: now, lastPushedCommentCount: Math.max(totalCommentCount, 0) },
+      { lastPushedAt: now, lastPushedCommentCount: Math.max(totalCommentCount, 0), sequence },
       logger,
     );
     return "none";
@@ -207,14 +256,25 @@ async function processFollowDigest(follow: FollowDigestRow, caller: CommentDiges
     return "failed";
   }
 
-  const baseline: FollowBaselineWrite = { lastPushedAt: now, lastPushedCommentCount: totalCommentCount };
+  const baseline: FollowBaselineWrite = { lastPushedAt: now, lastPushedCommentCount: totalCommentCount, sequence };
   const persisted = await persistFollowBaseline(follow.id, baseline, logger);
   if (!persisted) {
-    pendingFollowBaselineWrites.set(follow.id, baseline);
-    logger.warn(
-      { followId: follow.id, postId: follow.post.id, delivery: isUnknown ? "unknown" : "delivered" },
-      "followed post comment digest baseline write failed; delivery outcome preserved for later retry",
-    );
+    const latestPersistedSequence = latestPersistedFollowBaselineSequence.get(follow.id);
+    if (isPendingFollowBaselineStale(baseline, follow, latestPersistedSequence)) {
+      logger.warn(
+        { followId: follow.id, postId: follow.post.id, delivery: isUnknown ? "unknown" : "delivered" },
+        "discarded stale follow digest baseline write failure after newer baseline persisted",
+      );
+    } else {
+      const existingPending = pendingFollowBaselineWrites.get(follow.id);
+      if (!existingPending || baseline.sequence > existingPending.sequence) {
+        pendingFollowBaselineWrites.set(follow.id, baseline);
+      }
+      logger.warn(
+        { followId: follow.id, postId: follow.post.id, delivery: isUnknown ? "unknown" : "delivered" },
+        "followed post comment digest baseline write failed; delivery outcome preserved for later retry",
+      );
+    }
   }
   if (isUnknown) {
     logger.warn({ followId: follow.id, postId: follow.post.id }, "followed post comment digest delivery uncertain; baseline advanced");

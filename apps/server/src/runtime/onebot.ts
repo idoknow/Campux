@@ -1577,7 +1577,14 @@ export class OneBotRuntime {
     if (!connection) {
       return "failed";
     }
-    if (!await this.ensureConnectionTenantActive(connection)) {
+    let tenantActive = false;
+    try {
+      tenantActive = await this.ensureConnectionTenantActive(connection);
+    } catch (error) {
+      this.logger.warn({ error, botAccountId, botQqUin, tenantId }, "failed to verify tenant activity before sending private message");
+      return "failed";
+    }
+    if (!tenantActive) {
       return "failed";
     }
     if (

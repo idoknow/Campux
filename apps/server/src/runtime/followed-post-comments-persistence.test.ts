@@ -133,4 +133,122 @@ describe("followed post comment digest baseline persistence", () => {
     expect(second).toEqual({ pushed: 1, uncertain: 0 });
     expect(state.sends).toHaveLength(2);
   });
+
+  test("discards stale pending baseline after an overlapping send persists a newer baseline", async () => {
+    state.follows = [followRecord("f-overlap", 7)];
+    let signalFirstSend!: () => void;
+    const firstSendStarted = new Promise<void>((resolve) => {
+      signalFirstSend = resolve;
+    });
+    let releaseFirstSend!: () => void;
+    const firstSendGate = new Promise<void>((resolve) => {
+      releaseFirstSend = resolve;
+    });
+    let signalSecondSend!: () => void;
+    const secondSendStarted = new Promise<void>((resolve) => {
+      signalSecondSend = resolve;
+    });
+    let releaseSecondSend!: () => void;
+    const secondSendGate = new Promise<void>((resolve) => {
+      releaseSecondSend = resolve;
+    });
+    let callCount = 0;
+    const caller = {
+      sendPrivateMessageViaTenantBots: async (...args: any[]): Promise<boolean | "delivered" | "unknown" | "failed"> => {
+        state.sends.push(args);
+        callCount += 1;
+        if (callCount === 1) {
+          signalFirstSend();
+          await firstSendGate;
+          return "delivered";
+        }
+        if (callCount === 2) {
+          signalSecondSend();
+          await secondSendGate;
+          return "delivered";
+        }
+        return state.delivery;
+      },
+    };
+
+    const firstAttempt = pushFollowedPostCommentDigests(caller, loggerStub() as never, pushSlot);
+    await firstSendStarted;
+
+    // 重叠的另一次推送看到评论数下降为 5，等待第一次推送落库后再成功持久化更新基线。
+    state.follows[0].post.qzonePostMetrics[0].commentCount = 5;
+    const secondAttempt = pushFollowedPostCommentDigests(caller, loggerStub() as never, pushSlot);
+    await secondSendStarted;
+
+    // 第一次推送先完成但基线写入失败，暂存较早的基线。
+    state.failUpdatesRemaining = 1;
+    releaseFirstSend();
+    const firstResult = await firstAttempt;
+    expect(firstResult).toEqual({ pushed: 1, uncertain: 0 });
+    expect(state.follows[0].lastPushedCommentCount).toBe(0);
+
+    // 第二次推送成功持久化更新基线，并清理较早的 pending 记录。
+    releaseSecondSend();
+    const overlapping = await secondAttempt;
+    expect(overlapping).toEqual({ pushed: 1, uncertain: 0 });
+    expect(state.follows[0].lastPushedCommentCount).toBe(5);
+
+    // 较早 pending 基线不得覆盖已持久化的更新基线；明确拒绝时也应保留更新基线。
+    state.follows[0].post.qzonePostMetrics[0].commentCount = 6;
+    state.delivery = "failed";
+    const rejected = await pushFollowedPostCommentDigests(caller, loggerStub() as never, pushSlot);
+    expect(rejected).toEqual({ pushed: 0, uncertain: 0 });
+    expect(state.follows[0].lastPushedCommentCount).toBe(5);
+    expect(state.sends).toHaveLength(3);
+    expect(String(state.sends[2]?.[2])).toContain("新增 1 条");
+
+    state.delivery = "delivered";
+    const delivered = await pushFollowedPostCommentDigests(caller, loggerStub() as never, pushSlot);
+    expect(delivered).toEqual({ pushed: 1, uncertain: 0 });
+    expect(state.follows[0].lastPushedCommentCount).toBe(6);
+    expect(String(state.sends[3]?.[2])).toContain("新增 1 条");
+  });
+
+  test("does not overwrite newer persisted baseline when an earlier overlapping send finishes later", async () => {
+    state.follows = [followRecord("f-overlap-success", 4)];
+    let signalFirstSend!: () => void;
+    const firstSendStarted = new Promise<void>((resolve) => {
+      signalFirstSend = resolve;
+    });
+    let releaseFirstSend!: () => void;
+    const firstSendGate = new Promise<void>((resolve) => {
+      releaseFirstSend = resolve;
+    });
+    let callCount = 0;
+    const caller = {
+      sendPrivateMessageViaTenantBots: async (...args: any[]): Promise<"delivered"> => {
+        state.sends.push(args);
+        callCount += 1;
+        if (callCount === 1) {
+          signalFirstSend();
+          await firstSendGate;
+          return "delivered";
+        }
+        return "delivered";
+      },
+    };
+
+    const firstAttempt = pushFollowedPostCommentDigests(caller, loggerStub() as never, pushSlot);
+    await firstSendStarted;
+
+    state.follows[0].post.qzonePostMetrics[0].commentCount = 3;
+    const overlapping = await pushFollowedPostCommentDigests(caller, loggerStub() as never, pushSlot);
+    expect(overlapping).toEqual({ pushed: 1, uncertain: 0 });
+    expect(state.follows[0].lastPushedCommentCount).toBe(3);
+
+    releaseFirstSend();
+    const firstResult = await firstAttempt;
+    expect(firstResult).toEqual({ pushed: 1, uncertain: 0 });
+    expect(state.follows[0].lastPushedCommentCount).toBe(3);
+
+    state.follows[0].post.qzonePostMetrics[0].commentCount = 4;
+    const next = await pushFollowedPostCommentDigests(caller, loggerStub() as never, pushSlot);
+    expect(next).toEqual({ pushed: 1, uncertain: 0 });
+    expect(state.follows[0].lastPushedCommentCount).toBe(4);
+    expect(String(state.sends[2]?.[2])).toContain("新增 1 条");
+  });
 });

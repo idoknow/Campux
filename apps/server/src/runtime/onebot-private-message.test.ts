@@ -5,6 +5,7 @@ process.env.CAMPUX_BOT_SESSION_SECRET = process.env.CAMPUX_BOT_SESSION_SECRET ??
 const state = {
   bots: [] as Array<{ id: string; tenantId: string; qqUin: bigint; enabled: boolean }>,
   tenantActive: true,
+  failTenantLookupRemaining: 0,
   failTransactionAfterAck: false,
   failTransactionBeforeCallback: false,
   sent: [] as Array<{ tenantId: string; botAccountId: string; payload: any }>,
@@ -12,7 +13,13 @@ const state = {
 
 const prismaMock: any = {
   tenant: {
-    findFirst: async (args: any) => (state.tenantActive ? { id: args.where.id } : null),
+    findFirst: async (args: any) => {
+      if (state.failTenantLookupRemaining > 0) {
+        state.failTenantLookupRemaining -= 1;
+        throw new Error("tenant lookup failed");
+      }
+      return state.tenantActive ? { id: args.where.id } : null;
+    },
     findUnique: async () => ({ status: state.tenantActive ? "active" : "paused" }),
   },
   botAccount: {
@@ -50,6 +57,7 @@ afterAll(() => {
 beforeEach(() => {
   state.bots = [];
   state.tenantActive = true;
+  state.failTenantLookupRemaining = 0;
   state.failTransactionAfterAck = false;
   state.failTransactionBeforeCallback = false;
   state.sent = [];
@@ -177,5 +185,25 @@ describe("OneBot tenant-bound private messages", () => {
     await expect(runtime.sendPrivateMessageViaTenantBotAccount("tenant-b", "bot-1", 123456n, "hello"))
       .resolves.toBe("failed");
     expect(state.sent).toHaveLength(0);
+  });
+
+  test("tenant activity probe failure before dispatch returns failed and tenant-wide sender can fall back", async () => {
+    state.bots = [
+      { id: "bot-1", tenantId: "tenant-b", qqUin: 20001n, enabled: true },
+      { id: "bot-2", tenantId: "tenant-b", qqUin: 20002n, enabled: true },
+    ];
+    const runtime = new OneBotRuntime({} as never, loggerStub() as never) as any;
+    setupConnection(runtime, { tenantId: "tenant-b", botAccountId: "bot-1", qqUin: "20001" });
+    setupConnection(runtime, { tenantId: "tenant-b", botAccountId: "bot-2", qqUin: "20002" });
+
+    state.failTenantLookupRemaining = 1;
+    await expect(runtime.sendPrivateMessageViaTenantBotAccount("tenant-b", "bot-1", 123456n, "hello"))
+      .resolves.toBe("failed");
+    expect(state.sent).toHaveLength(0);
+
+    state.failTenantLookupRemaining = 1;
+    await expect(runtime.sendPrivateMessageViaTenantBots("tenant-b", 123456n, "hello"))
+      .resolves.toBe("delivered");
+    expect(state.sent.map((item) => item.botAccountId)).toEqual(["bot-2"]);
   });
 });

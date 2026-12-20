@@ -322,10 +322,13 @@ export function PostsPage({
   // 轮询静默刷新时始终按当前页面/筛选/关键词拉取，避免点击刷新后切页被旧闭包覆盖。
   const publishedQueryRef = useRef({ page: publishedPage, tagFilter: publishedTagFilter, keyword: publishedKeyword, limit: publishedPagination.limit });
   publishedQueryRef.current = { page: publishedPage, tagFilter: publishedTagFilter, keyword: publishedKeyword, limit: publishedPagination.limit };
-  // 前台/静默/搜索共用请求序号：只有最新请求可以写入列表，避免过期响应覆盖当前分页。
+  // 前台查询序号：仅前台/搜索请求推进，用于拒绝过期查询响应；静默刷新不推进它，失败时不会作废前台成功结果。
   const publishedRequestSeqRef = useRef(0);
-  // 仅前台请求管理加载态，静默刷新不改变加载态但会使较旧的列表写入失效。
+  // 仅前台请求管理加载态。
   const publishedForegroundSeqRef = useRef(0);
+  // 所有列表请求的全局发起顺序与实际写入顺序：避免后返回的旧请求覆盖较新的成功结果；失败请求不推进写入顺序。
+  const publishedRequestOrderRef = useRef(0);
+  const publishedLatestWriteOrderRef = useRef(0);
   const [mineKeyword, setMineKeyword] = useState("");
   const [mineSearchPosts, setMineSearchPosts] = useState<PostItem[] | null>(null);
   const [mineSearchPagination, setMineSearchPagination] = useState<Pagination | null>(null);
@@ -1386,6 +1389,7 @@ export function PostsPage({
   async function refreshPublishedFeed(page = publishedPage, tagFilter = publishedTagFilter) {
     const requestSeq = ++publishedRequestSeqRef.current;
     const foregroundSeq = ++publishedForegroundSeqRef.current;
+    const requestOrder = ++publishedRequestOrderRef.current;
     const params = new URLSearchParams({
       page: String(page),
       limit: String(publishedPagination.limit),
@@ -1396,7 +1400,8 @@ export function PostsPage({
     setPublishedLoading(true);
     try {
       const data = await api<{ items: PublishedFeedItem[]; pagination: Pagination }>(`/api/posts/published?${params}`);
-      if (requestSeq !== publishedRequestSeqRef.current) return;
+      if (requestSeq !== publishedRequestSeqRef.current || requestOrder < publishedLatestWriteOrderRef.current) return;
+      publishedLatestWriteOrderRef.current = requestOrder;
       publishedItemsRef.current = data.items;
       setPublishedItems(data.items);
       setPublishedPagination(data.pagination);
@@ -1410,7 +1415,8 @@ export function PostsPage({
   // 指标刷新轮询专用：只静默拉取当前已发布列表（带当前筛选/关键词），不触发整页刷新加载态。
   async function refreshPublishedFeedSilently() {
     const query = publishedQueryRef.current;
-    const requestSeq = ++publishedRequestSeqRef.current;
+    const foregroundSeqAtStart = publishedRequestSeqRef.current;
+    const requestOrder = ++publishedRequestOrderRef.current;
     const params = new URLSearchParams({
       page: String(query.page),
       limit: String(query.limit),
@@ -1425,7 +1431,8 @@ export function PostsPage({
     const data = await api<{ items: PublishedFeedItem[]; pagination: Pagination }>(`/api/posts/published?${params}`);
     const currentQuery = publishedQueryRef.current;
     if (
-      requestSeq !== publishedRequestSeqRef.current
+      foregroundSeqAtStart !== publishedRequestSeqRef.current
+      || requestOrder < publishedLatestWriteOrderRef.current
       || currentQuery.page !== query.page
       || currentQuery.tagFilter !== query.tagFilter
       || currentQuery.keyword !== query.keyword
@@ -1433,6 +1440,7 @@ export function PostsPage({
     ) {
       return;
     }
+    publishedLatestWriteOrderRef.current = requestOrder;
     publishedItemsRef.current = data.items;
     setPublishedItems(data.items);
     setPublishedPagination(data.pagination);
@@ -2093,6 +2101,7 @@ export function PostsPage({
     const keyword = publishedKeyword.trim();
     const requestSeq = ++publishedRequestSeqRef.current;
     const foregroundSeq = ++publishedForegroundSeqRef.current;
+    const requestOrder = ++publishedRequestOrderRef.current;
     const params = new URLSearchParams({
       page: String(page),
       limit: String(publishedPagination.limit),
@@ -2106,7 +2115,8 @@ export function PostsPage({
     setPublishedLoading(true);
     try {
       const data = await api<{ items: PublishedFeedItem[]; pagination: Pagination }>(`/api/posts/published?${params}`);
-      if (requestSeq !== publishedRequestSeqRef.current) return;
+      if (requestSeq !== publishedRequestSeqRef.current || requestOrder < publishedLatestWriteOrderRef.current) return;
+      publishedLatestWriteOrderRef.current = requestOrder;
       publishedItemsRef.current = data.items;
       setPublishedItems(data.items);
       setPublishedPagination(data.pagination);
@@ -4475,10 +4485,27 @@ function QZoneStatsBlock({
         const hasCounts =
           target.visitorCount !== null || target.likeCount !== null || target.commentCount !== null || target.forwardCount !== null;
         const key = `${target.qzoneTid}-${target.targetName}`;
+        const showWebComments = Boolean(enableWebComments && postId && target.attemptId);
+        if (!target.lastError && !hasCounts && !showWebComments) {
+          return null;
+        }
+        // 只为该目标构造一次 CommentsPanel 元素，并固定在同一父节点、同一子节点位置渲染，
+        // 避免错误/指标状态切换时卸载面板导致未发送草稿与回复目标丢失。
+        const commentsPanel = showWebComments ? (
+          <CommentsPanel
+            postId={postId}
+            attemptId={target.attemptId}
+            targetName={target.botName ?? target.targetName}
+            showTitle={multi}
+            canModerate={canViewDeleted}
+            snapshotAt={target.checkedAt}
+            onDelete={onDeleteComment ?? (() => undefined)}
+          />
+        ) : null;
 
-        if (target.lastError) {
-          return (
-            <div key={key} className="grid gap-1.5">
+        return (
+          <div key={key} className="rounded-md border border-slate-100 bg-white px-2.5 py-2">
+            {target.lastError ? (
               <div className="flex gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] font-semibold leading-5 text-amber-900">
                 <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
                 <span className="min-w-0 break-words">
@@ -4487,73 +4514,30 @@ function QZoneStatsBlock({
                   {target.checkedAt ? `（${formatFullDateTime(target.checkedAt)}）` : ""}
                 </span>
               </div>
-              {enableWebComments && postId && target.attemptId ? (
-                <div className="rounded-md border border-slate-100 bg-white px-2.5 py-2">
-                  <CommentsPanel
-                    postId={postId}
-                    attemptId={target.attemptId}
-                    targetName={target.botName ?? target.targetName}
-                    showTitle={multi}
-                    canModerate={canViewDeleted}
-                    snapshotAt={target.checkedAt}
-                    onDelete={onDeleteComment ?? (() => undefined)}
-                  />
+            ) : null}
+            {!target.lastError && hasCounts ? (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                {multi ? (
+                  <span className="flex min-w-0 items-center gap-1 truncate text-[11px] font-black text-slate-600">
+                    <Share2Icon className="size-3 shrink-0 text-slate-400" />
+                    {target.botName ?? target.targetName}
+                  </span>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                  <QZoneMetricItem icon={EyeIcon} label="浏览" value={target.visitorCount} />
+                  <QZoneMetricItem icon={HeartIcon} label="点赞" value={target.likeCount} />
+                  <QZoneMetricItem icon={MessageCircleIcon} label="评论" value={target.commentCount} />
+                  <QZoneMetricItem icon={Share2Icon} label="转发" value={target.forwardCount} />
                 </div>
-              ) : null}
-            </div>
-          );
-        }
-
-        if (!hasCounts) {
-          if (!(enableWebComments && postId && target.attemptId)) {
-            return null;
-          }
-          return (
-            <div key={key} className="rounded-md border border-slate-100 bg-white px-2.5 py-2">
-              <CommentsPanel
-                postId={postId}
-                attemptId={target.attemptId}
-                targetName={target.botName ?? target.targetName}
-                showTitle={multi}
-                canModerate={canViewDeleted}
-                snapshotAt={target.checkedAt}
-                onDelete={onDeleteComment ?? (() => undefined)}
-              />
-            </div>
-          );
-        }
-
-        return (
-          <div key={key} className="rounded-md border border-slate-100 bg-white px-2.5 py-2">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              {multi ? (
-                <span className="flex min-w-0 items-center gap-1 truncate text-[11px] font-black text-slate-600">
-                  <Share2Icon className="size-3 shrink-0 text-slate-400" />
-                  {target.botName ?? target.targetName}
-                </span>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                <QZoneMetricItem icon={EyeIcon} label="浏览" value={target.visitorCount} />
-                <QZoneMetricItem icon={HeartIcon} label="点赞" value={target.likeCount} />
-                <QZoneMetricItem icon={MessageCircleIcon} label="评论" value={target.commentCount} />
-                <QZoneMetricItem icon={Share2Icon} label="转发" value={target.forwardCount} />
+                {target.checkedAt ? (
+                  <span className="ml-auto text-[11px] font-semibold text-slate-400">更新 {formatFullDateTime(target.checkedAt)}</span>
+                ) : null}
               </div>
-              {target.checkedAt ? (
-                <span className="ml-auto text-[11px] font-semibold text-slate-400">更新 {formatFullDateTime(target.checkedAt)}</span>
-              ) : null}
-            </div>
-            {enableWebComments && postId && target.attemptId ? (
-              <CommentsPanel
-                postId={postId}
-                attemptId={target.attemptId}
-                targetName={target.botName ?? target.targetName}
-                showTitle={multi}
-                canModerate={canViewDeleted}
-                snapshotAt={target.checkedAt}
-                onDelete={onDeleteComment ?? (() => undefined)}
-              />
-            ) : (
-              <QZoneCommentsList comments={target.comments ?? []} moderation={moderation} canViewDeleted={canViewDeleted} attemptId={target.attemptId} />
+            ) : null}
+            {commentsPanel ?? (
+              !target.lastError && hasCounts ? (
+                <QZoneCommentsList comments={target.comments ?? []} moderation={moderation} canViewDeleted={canViewDeleted} attemptId={target.attemptId} />
+              ) : null
             )}
           </div>
         );

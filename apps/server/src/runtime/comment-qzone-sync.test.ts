@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { QZoneComment } from "@campux/integrations";
 import {
+  buildPreSnapshotStagePayload,
   buildQZoneSyncPlan,
   findPublishedCommentInSnapshot,
+  isPreSnapshotStageReusable,
+  parsePreSnapshotStagePayload,
   parseStoredSubmittedContent,
   parseSubmittedContentCandidates,
   serializeSubmittedContentCandidates,
@@ -259,6 +262,39 @@ describe("submitted content candidates", () => {
     });
     expect(parseStoredSubmittedContent(null)).toEqual({ candidates: [], singleContent: null });
     expect(parseSubmittedContentCandidates("[not-json")).toEqual(["[not-json"]);
+  });
+});
+
+describe("pre-publish snapshot stage payload", () => {
+  test("stores plan identity with excluded ids and becomes stale when plan text changes", () => {
+    const plan = buildQZoneSyncPlan({
+      content: "你好",
+      author: { displayName: "旧昵称", qqUin: "123456" },
+    });
+    if (plan.kind !== "publish") throw new Error("expected publish plan");
+    const staged = buildPreSnapshotStagePayload(plan, ["old-id", "old-id", "another-id"]);
+    expect(staged.excludedIds).toEqual(["old-id", "another-id"]);
+    const parsed = parsePreSnapshotStagePayload(JSON.parse(JSON.stringify(staged)));
+    expect(parsed).toEqual(staged);
+    expect(isPreSnapshotStageReusable(parsed, plan)).toBe(true);
+
+    const renamedPlan = buildQZoneSyncPlan({
+      content: "你好",
+      author: { displayName: "新昵称", qqUin: "123456" },
+    });
+    if (renamedPlan.kind !== "publish") throw new Error("expected publish plan");
+    expect(isPreSnapshotStageReusable(parsed, renamedPlan)).toBe(false);
+  });
+
+  test("rejects legacy array stage payloads so preflight is redone", () => {
+    const plan = buildQZoneSyncPlan({
+      content: "你好",
+      author: { displayName: "昵称", qqUin: "123456" },
+    });
+    if (plan.kind !== "publish") throw new Error("expected publish plan");
+    expect(parsePreSnapshotStagePayload(["old-id"])).toBeNull();
+    expect(parsePreSnapshotStagePayload({ planIdentity: "", excludedIds: [] })).toBeNull();
+    expect(isPreSnapshotStageReusable(null, plan)).toBe(false);
   });
 });
 
