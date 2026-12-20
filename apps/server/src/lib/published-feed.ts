@@ -185,19 +185,34 @@ export type QZoneAttemptFallbackSource = {
 
 /**
  * 指标快照由独立的刷新任务异步生成（刚发布、刷新任务排队中或被跳过时都可能还没有）。
- * 评论线程挂在发布记录上而不是指标上：为缺少指标的已成功 QZone 发布记录补齐占位目标，
- * 让多墙号卡片始终按墙号/发布记录展示评论区，而不是退化成无 attemptId 的站内评论区
- * （服务端会因稿件存在成功的 QZone 发布记录而返回“请指定要评论的墙号”）。
+ * 评论线程挂在发布记录上而不是指标上：
+ * - 只保留发布记录当前仍为 succeeded 的指标，避免某墙号发布失败/重试期间仍展示它残留的评论区；
+ * - 为缺少指标的已成功 QZone 发布记录补齐占位目标，让多墙号卡片始终按墙号/发布记录展示评论区，
+ *   而不是退化成无 attemptId 的站内评论区（服务端会因稿件存在成功的 QZone 发布记录而返回“请指定要评论的墙号”）。
  */
 export function withAttemptFallbackMetrics(
   metrics: PostQZoneMetric[],
   attempts: QZoneAttemptFallbackSource[] | undefined,
 ): PostQZoneMetric[] {
+  const attemptById = new Map((attempts ?? []).map((attempt) => [attempt.id, attempt]));
+  const visibleMetrics = metrics.filter((metric) => {
+    const attemptId = metric.publishAttempt?.id;
+    const attempt = attemptId ? attemptById.get(attemptId) : undefined;
+    const status = attempt?.status ?? metric.publishAttempt?.status;
+    if (status !== undefined && status !== "succeeded") {
+      return false;
+    }
+    // 发布记录重新发布成功后会拿到新的 qzoneTid；旧指标属于旧说说，不能继续展示旧评论区。
+    if (attempt?.qzoneTid && metric.qzoneTid !== attempt.qzoneTid) {
+      return false;
+    }
+    return true;
+  });
   if (!attempts || attempts.length === 0) {
-    return metrics;
+    return visibleMetrics;
   }
   const coveredAttemptIds = new Set(
-    metrics.map((metric) => metric.publishAttempt?.id).filter((id): id is string => Boolean(id)),
+    visibleMetrics.map((metric) => metric.publishAttempt?.id).filter((id): id is string => Boolean(id)),
   );
   const fallback: PostQZoneMetric[] = [];
   for (const attempt of attempts) {
@@ -224,6 +239,7 @@ export function withAttemptFallbackMetrics(
       qzoneTid: attempt.qzoneTid,
       publishAttempt: {
         id: attempt.id,
+        status: attempt.status,
         publishTarget: {
           displayName: target.displayName,
           ...(target.botAccount ? { botAccount: target.botAccount } : {}),
@@ -231,7 +247,7 @@ export function withAttemptFallbackMetrics(
       },
     });
   }
-  return fallback.length > 0 ? [...metrics, ...fallback] : metrics;
+  return fallback.length > 0 ? [...visibleMetrics, ...fallback] : visibleMetrics;
 }
 
 export function filterPublishedFeedByTag(items: PublishedFeedItem[], tag: string | null | undefined): PublishedFeedItem[] {

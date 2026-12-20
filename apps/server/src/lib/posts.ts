@@ -39,6 +39,7 @@ export type PostQZoneMetric = {
   qzoneTid: string;
   publishAttempt?: {
     id: string;
+    status?: string;
     publishTarget?: {
       displayName: string;
       botAccount?: {

@@ -104,6 +104,7 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
         publishAttempt: {
           select: {
             id: true,
+            status: true,
             publishTarget: {
               select: {
                 displayName: true,

@@ -268,6 +268,64 @@ describe("buildPublishedFeed", () => {
     expect(metrics[1]!.publishAttempt?.publishTarget?.botAccount?.qqUin).toBe(BigInt(20002));
   });
 
+  test("withAttemptFallbackMetrics：某墙号发布失败期间隐藏其评论区（含残留指标），发布成功后恢复", () => {
+    const metricA = makeMetric({
+      qzoneTid: "tid-a",
+      publishAttempt: {
+        id: "attempt-a",
+        publishTarget: { displayName: "墙A", botAccount: { displayName: "墙号A", qqUin: BigInt(20001) } },
+      },
+    });
+    const metricB = makeMetric({
+      qzoneTid: "tid-b",
+      publishAttempt: {
+        id: "attempt-b",
+        publishTarget: { displayName: "墙B", botAccount: { displayName: "墙号B", qqUin: BigInt(20002) } },
+      },
+    });
+    const failedAttempts = [
+      {
+        id: "attempt-a",
+        status: "succeeded",
+        qzoneTid: "tid-a",
+        publishTarget: { type: "qzone", enabled: true, displayName: "墙A", botAccount: { displayName: "墙号A", qqUin: BigInt(20001) } },
+      },
+      {
+        id: "attempt-b",
+        status: "failed",
+        qzoneTid: null,
+        publishTarget: { type: "qzone", enabled: true, displayName: "墙B", botAccount: { displayName: "墙号B", qqUin: BigInt(20002) } },
+      },
+    ];
+    const hidden = withAttemptFallbackMetrics([metricA, metricB], failedAttempts);
+    expect(hidden.map((item) => item.publishAttempt?.id)).toEqual(["attempt-a"]);
+
+    const metricsOnlyByStatus = withAttemptFallbackMetrics([
+      metricA,
+      makeMetric({
+        qzoneTid: "tid-b",
+        publishAttempt: {
+          id: "attempt-b",
+          status: "failed",
+          publishTarget: { displayName: "墙B", botAccount: { displayName: "墙号B", qqUin: BigInt(20002) } },
+        },
+      }),
+    ], undefined);
+    expect(metricsOnlyByStatus.map((item) => item.publishAttempt?.id)).toEqual(["attempt-a"]);
+
+    // 墙B 重新发布成功后，即使指标快照还没生成，也恢复对应墙号的评论区。
+    const recovered = withAttemptFallbackMetrics([metricA, metricB], [
+      failedAttempts[0]!,
+      {
+        ...failedAttempts[1]!,
+        status: "succeeded",
+        qzoneTid: "tid-b-new",
+      },
+    ]);
+    expect(recovered.map((item) => item.publishAttempt?.id)).toEqual(["attempt-a", "attempt-b"]);
+    expect(recovered[1]!.qzoneTid).toBe("tid-b-new");
+  });
+
   test("按标签过滤 single 和 batch feed", () => {
     const tag = {
       id: "tag-gaokao",

@@ -1567,6 +1567,7 @@ export function registerPostRoutes(app: FastifyInstance, config: CampuxConfig, q
         publishAttempt: {
           select: {
             id: true,
+            status: true,
             publishTarget: {
               select: {
                 displayName: true,
