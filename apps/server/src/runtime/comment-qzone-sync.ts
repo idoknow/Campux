@@ -15,7 +15,7 @@ import { writeAuditLog } from "../lib/audit";
 import { qzoneCookieDomain } from "../lib/bot-workflows";
 import { decryptJson } from "../lib/secret-json";
 import { isTenantRuntimeActive, tenantRuntimeRelationFilter } from "../lib/tenant-runtime";
-import { runWithActiveTenantLease } from "../lib/tenant-runtime-lease";
+import { lockTenantRuntime, runWithActiveTenantLease } from "../lib/tenant-runtime-lease";
 import { readTenantPluginConfig } from "../lib/tenant-plugin-config";
 import { normalizeQZoneComments } from "../lib/posts";
 import type { RuntimeJob, RuntimeQueue } from "./queue";
@@ -539,6 +539,12 @@ async function clearUnsentDispatchMarkerAtomically(params: {
 }): Promise<UnsentDispatchCleanupResult> {
   const { commentId, tenantId, failureMessage = null } = params;
   return prisma.$transaction(async (transaction) => {
+    // 与删除事务/租户状态转换使用同一把租户行锁串行化，避免两边都先读到旧的
+    // visible/dispatching 后交错提交，留下无标记的 pending 删除评论。
+    const lockedTenant = await lockTenantRuntime(transaction, tenantId);
+    if (!lockedTenant) {
+      return { cleared: false, cancelled: false };
+    }
     const fresh = await transaction.postComment.findUnique({
       where: { id: commentId },
       select: { status: true, qzoneSyncState: true, qzoneSyncPhase: true },

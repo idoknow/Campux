@@ -15,22 +15,56 @@ const state = {
   tenantActive: true,
   transactionCalls: 0,
   updateManyCalls: 0,
+  findUniqueCalls: 0,
+  operations: [] as string[],
+  lockAcquisitions: 0,
 };
+
+let tenantLockTail: Promise<void> = Promise.resolve();
+
+async function acquireTenantLock(): Promise<() => void> {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const previous = tenantLockTail;
+  tenantLockTail = previous.then(() => held);
+  await previous;
+  state.lockAcquisitions += 1;
+  return release;
+}
 
 const prismaMock: any = {
   $transaction: async (operation: any) => {
     state.transactionCalls += 1;
-    return operation(prismaMock);
+    const lockState: { release: (() => void) | null } = { release: null };
+    const transaction = {
+      ...prismaMock,
+      $executeRaw: async () => {
+        state.operations.push("lock");
+        lockState.release = await acquireTenantLock();
+        return 1;
+      },
+    };
+    try {
+      return await operation(transaction);
+    } finally {
+      lockState.release?.();
+    }
   },
-  $executeRaw: async () => 1,
   tenant: {
     findUnique: async () => ({ status: state.tenantActive ? "active" : "paused" }),
     findFirst: async (args: any) => (state.tenantActive ? { id: args?.where?.id ?? "tenant-1" } : null),
   },
   postComment: {
-    findUnique: async () => (state.comment ? { ...state.comment } : null),
+    findUnique: async () => {
+      state.findUniqueCalls += 1;
+      state.operations.push("findUnique");
+      return state.comment ? { ...state.comment } : null;
+    },
     updateMany: async (args: any) => {
       state.updateManyCalls += 1;
+      state.operations.push("updateMany");
       if (!state.comment) return { count: 0 };
       const where = args.where ?? {};
       if (where.id && where.id !== state.comment.id) return { count: 0 };
@@ -60,6 +94,10 @@ beforeEach(() => {
   state.tenantActive = true;
   state.transactionCalls = 0;
   state.updateManyCalls = 0;
+  state.findUniqueCalls = 0;
+  state.operations = [];
+  state.lockAcquisitions = 0;
+  tenantLockTail = Promise.resolve();
 });
 
 function loggerStub() {
@@ -91,6 +129,7 @@ describe("unsent QZone dispatch marker cleanup", () => {
     expect(cleared).toBe(true);
     expect(state.transactionCalls).toBe(1);
     expect(state.updateManyCalls).toBe(1);
+    expect(state.operations).toEqual(["lock", "findUnique", "updateMany"]);
     expect(state.comment.qzoneSyncPhase).toBeNull();
     expect(state.comment.qzoneSyncState).toBe("none");
     expect(state.comment.syncAttempts).toBe(0);
@@ -183,5 +222,56 @@ describe("unsent QZone dispatch marker cleanup", () => {
     expect(state.comment.qzoneSyncState).toBe("pending");
     expect(state.comment.syncAttempts).toBe(2);
     expect(state.comment.qzoneSyncError).toBeNull();
+  });
+
+  test("cleanup waits for delete transaction tenant lock and cancels deleted pending comment", async () => {
+    state.comment = {
+      id: "c5",
+      tenantId: "t1",
+      status: "visible",
+      qzoneSyncState: "pending",
+      qzoneSyncPhase: "dispatching",
+      syncAttempts: 0,
+      qzoneSyncError: null,
+    };
+    let signalDeleteRead!: () => void;
+    const deleteRead = new Promise<void>((resolve) => {
+      signalDeleteRead = resolve;
+    });
+    let releaseDelete!: () => void;
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+
+    const deleteTransaction = prismaMock.$transaction(async (transaction: any) => {
+      await transaction.$executeRaw`UPDATE "Tenant" SET "status" = "status" WHERE "id" = ${"t1"}`;
+      const fresh = await transaction.postComment.findUnique({
+        where: { id: "c5" },
+        select: { status: true, qzoneSyncState: true, qzoneSyncPhase: true },
+      });
+      expect(fresh.status).toBe("visible");
+      signalDeleteRead();
+      await deleteGate;
+      // 删除路由在 dispatching 对账阶段只写删除状态，保留 pending 与 dispatching 标记。
+      await transaction.postComment.update({
+        where: { id: "c5" },
+        data: { status: "deleted", deletedAt: new Date() },
+      });
+    });
+
+    await deleteRead;
+    const cleanupPromise = resetUnsentDispatchMarker("c5", "t1", loggerStub() as never);
+    await Promise.resolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    // 清理事务被同一把租户行锁阻塞，在删除事务提交前不能读取评论行。
+    expect(state.findUniqueCalls).toBe(1);
+
+    releaseDelete();
+    await deleteTransaction;
+    await expect(cleanupPromise).resolves.toBe(true);
+    expect(state.comment.status).toBe("deleted");
+    expect(state.comment.qzoneSyncPhase).toBeNull();
+    expect(state.comment.qzoneSyncState).toBe("none");
+    expect(state.comment.syncAttempts).toBe(0);
   });
 });
