@@ -122,8 +122,9 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
       orderBy: { createdAt: "asc" },
     } as const;
 
-    const windowStart = new Date(Date.UTC(years[years.length - 1] ?? nowParts.year, target.month - 1, target.day));
-    const windowEnd = new Date(Date.UTC(nowParts.year + 1, target.month - 1, target.day));
+    // 窗口按 UTC 日期前后各放宽一天，覆盖 Asia/Shanghai 本地日的边界；精确日期由 matchesLocalDate 过滤。
+    const windowStart = new Date(Date.UTC(years[years.length - 1] ?? nowParts.year, target.month - 1, target.day - 1));
+    const windowEnd = new Date(Date.UTC(nowParts.year + 1, target.month - 1, target.day + 1));
     const singles = await prisma.post.findMany({
       where: {
         tenantId,
@@ -159,8 +160,8 @@ export function registerTodayInHistoryRoutes(app: FastifyInstance) {
         tenantId,
         status: "published",
         flushedAt: {
-          gte: new Date(Date.UTC(target.year, target.month - 1, target.day)),
-          lt: new Date(Date.UTC(target.year + 1, target.month - 1, target.day)),
+          gte: windowStart,
+          lt: windowEnd,
         },
       },
       include: {
