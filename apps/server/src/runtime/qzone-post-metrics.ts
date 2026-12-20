@@ -1,7 +1,7 @@
 import type { FastifyBaseLogger } from "fastify";
 import { getQZoneEmotionComments, getQZoneEmotionMetrics, QZoneEmotionMetricsError } from "@campux/integrations";
 import type { QZoneComment } from "@campux/integrations";
-import { Prisma, JsonNull } from "@campux/db";
+import { Prisma, JsonNull, supportsAdvisoryLock } from "@campux/db";
 import { qzoneCookieDomain } from "../lib/bot-workflows";
 import { prisma } from "../lib/prisma";
 import { decryptJson } from "../lib/secret-json";
@@ -384,6 +384,33 @@ async function handleQZonePostMetricRefresh(
   }
 }
 
+// 在认领/失败写入事务内锁定并校验 attempt 最新状态：重发事务会清空 attempt.qzoneTid 并重置指标
+// checkedAt，时序上「重发先于认领」时，仅看 checkedAt 的认领条件（null/过期）会被重置本身满足，
+// 旧线程刷新仍能认领走并把旧 tid 写回。谁先提交谁赢：
+// - 认领/失败写入先拿到行锁：重发等锁；提交后重置仍会把 checkedAt 置 null，最终写入被 checkedAt
+//   乐观锁（见刷新成功/失败写入处）拦下；
+// - 重发先提交：这里读到的 qzoneTid 已被清空/不一致，直接放弃。
+// SQLite 没有行锁：单写者保证事务串行，事务内读到的即最新状态，跳过 FOR UPDATE。
+async function lockAndValidateAttemptForRefresh(
+  client: Prisma.TransactionClient | typeof prisma,
+  attemptId: string,
+  qzoneTid: string,
+): Promise<boolean> {
+  let current: { qzoneTid: string | null; status: string } | null = null;
+  if (supportsAdvisoryLock) {
+    const locked = await client.$queryRaw<Array<{ qzoneTid: string | null; status: string }>>`
+      SELECT "qzoneTid", "status" FROM "PublishAttempt" WHERE "id" = ${attemptId} FOR UPDATE`;
+    current = locked[0] ?? null;
+  } else {
+    const row = await client.publishAttempt.findUnique({
+      where: { id: attemptId },
+      select: { qzoneTid: true, status: true },
+    });
+    current = row ? { qzoneTid: row.qzoneTid, status: row.status } : null;
+  }
+  return Boolean(current) && current!.status === "succeeded" && current!.qzoneTid === qzoneTid;
+}
+
 // 导出供并发时序单测直接驱动（认领与重发的串行化契约）。
 export async function claimQZonePostMetricRefresh(
   attempt: {
@@ -400,16 +427,7 @@ export async function claimQZonePostMetricRefresh(
   staleWindowMs: number = refreshFreshnessMs,
 ) {
   const staleBefore = new Date(claimedAt.getTime() - staleWindowMs);
-  // 认领与重发串行化：重发事务会清空 attempt.qzoneTid 并重置指标 checkedAt，时序上「重发先于认领」
-  // 时，仅看 checkedAt 的认领条件（null/过期）会被重置本身满足，旧线程刷新仍能认领走并把旧 tid
-  // 写回。锁住 attempt 行后校验最新状态与 tid，谁先提交谁赢：
-  // - 认领先拿到行锁：重发等锁；认领提交后重置仍会把 checkedAt 置 null，最终写入被 checkedAt
-  //   乐观锁（见刷新成功/失败写入处）拦下；
-  // - 重发先提交：这里读到的 qzoneTid 已被清空/不一致，认领直接放弃。
-  const locked = await client.$queryRaw<Array<{ qzoneTid: string | null; status: string }>>`
-    SELECT "qzoneTid", "status" FROM "PublishAttempt" WHERE "id" = ${attempt.id} FOR UPDATE`;
-  const current = locked[0] ?? null;
-  if (!current || current.status !== "succeeded" || current.qzoneTid !== qzoneTid) {
+  if (!(await lockAndValidateAttemptForRefresh(client, attempt.id, qzoneTid))) {
     return false;
   }
   const existing = attempt.qzonePostMetrics[0] ?? null;
@@ -448,7 +466,8 @@ export async function claimQZonePostMetricRefresh(
   }
 }
 
-async function upsertMetricFailure(
+// 导出供并发时序单测直接驱动（失败写入与重发的串行化契约）。
+export async function upsertMetricFailure(
   attempt: {
     id: string;
     tenantId: string;
@@ -462,6 +481,11 @@ async function upsertMetricFailure(
   client: Prisma.TransactionClient | typeof prisma = prisma,
   claimedAt?: Date,
 ) {
+  // 与重发串行化（无登录态路径没有认领基线，必须在写入前校验 attempt 最新状态，
+  // 否则重发重置 checkedAt 后这里的失败写入会把 checkedAt 覆盖回去，推迟新线程刷新）。
+  if (!(await lockAndValidateAttemptForRefresh(client, attempt.id, qzoneTid))) {
+    return;
+  }
   const existingMetric = await client.qZonePostMetric.findUnique({
     where: { publishAttemptId: attempt.id },
     select: { qzoneTid: true },

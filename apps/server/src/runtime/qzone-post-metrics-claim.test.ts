@@ -1,6 +1,10 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
 
 const realPrismaModule = await import("../lib/prisma");
+const realDbModule = await import("@campux/db");
+
+// 强制 PG 分支（$queryRaw FOR UPDATE），覆盖行锁路径；SQLite 分支见 qzone-post-metrics-claim-sqlite.test.ts。
+mock.module("@campux/db", () => ({ ...realDbModule, supportsAdvisoryLock: true }));
 
 const state = {
   // $queryRaw 锁行后读到的 attempt 最新状态（重发提交后 qzoneTid 为 null / 状态为 queued）。
@@ -52,6 +56,7 @@ beforeEach(() => {
 
 afterAll(async () => {
   mock.module("../lib/prisma", () => realPrismaModule);
+  mock.module("@campux/db", () => realDbModule);
 });
 
 describe("claimQZonePostMetricRefresh 与重发串行化", () => {
