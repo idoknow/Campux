@@ -66,30 +66,30 @@ export function evaluateAutoModerationDecision(input: {
     action, reason, trace: { rules, finalAction: action, explanation: reason },
   });
 
-  add("policy.enabled", policy.enabled ? "pass" : "fail", policy.enabled ? "Automatic moderation is enabled." : "Automatic moderation is disabled.");
-  add("policy.kill_switch", policy.globalKillSwitch ? "fail" : "pass", policy.globalKillSwitch ? "Global kill switch is active." : "Global kill switch is inactive.");
+  add("policy.enabled", policy.enabled ? "pass" : "fail", policy.enabled ? "自动审核已开启。" : "自动审核已关闭。");
+  add("policy.kill_switch", policy.globalKillSwitch ? "fail" : "pass", policy.globalKillSwitch ? "全局紧急停止已启用。" : "全局紧急停止未启用。");
   if (!policy.enabled || policy.globalKillSwitch) return finish("manual_review", "自动审核已关闭或触发全局紧急停止");
 
   const validRisk = assessment.riskLevel === "low" || assessment.riskLevel === "medium" || assessment.riskLevel === "high" || assessment.riskLevel === "critical";
-  add("assessment.risk", !validRisk ? "indeterminate" : assessment.riskLevel === "low" ? "pass" : "fail", !validRisk ? "Risk level is unknown." : assessment.riskLevel === "low" ? "Risk level is low." : assessment.riskLevel === "medium" ? "Risk level is medium." : "Risk level is high or critical.");
+  add("assessment.risk", !validRisk ? "indeterminate" : assessment.riskLevel === "low" ? "pass" : "fail", !validRisk ? "风险等级未知。" : assessment.riskLevel === "low" ? "风险等级为低风险。" : assessment.riskLevel === "medium" ? "风险等级为中风险。" : "风险等级为高风险或严重风险。");
   if (!validRisk) return finish("manual_review", "未知风险必须人工审核");
   const highRisk = assessment.riskLevel === "high" || assessment.riskLevel === "critical";
   const { postIntent } = classifyHighRiskPostIntent(assessment, postText);
   if (highRisk && (postIntent === "contextual" || postIntent === "unclear")) {
-    add("assessment.post_intent", postIntent === "contextual" ? "pass" : "indeterminate", postIntent === "contextual" ? "Text indicates warning/debunking/discussion; follow AI action and confidence." : "High-risk intent is unclear; manual review is required.");
+    add("assessment.post_intent", postIntent === "contextual" ? "pass" : "indeterminate", postIntent === "contextual" ? "文本属于提醒、辟谣或讨论语境，按 AI 建议动作与置信度继续判断。" : "高风险内容意图不明确，需人工复审。");
     if (postIntent === "unclear") return finish("manual_review", "高风险内容意图不明确，需人工复审");
   }
 
-  add("assessment.sensitive_findings", assessment.sensitiveFindings.length === 0 ? "pass" : "fail", assessment.sensitiveFindings.length === 0 ? "No sensitive findings." : "Sensitive findings require human review.");
+  add("assessment.sensitive_findings", assessment.sensitiveFindings.length === 0 ? "pass" : "fail", assessment.sensitiveFindings.length === 0 ? "未发现敏感信息。" : "发现敏感信息，需人工复审。");
   if (assessment.sensitiveFindings.length > 0 && assessment.suggestedAction !== "reject") return finish("manual_review", "敏感信息必须人工复审");
   if (assessment.sensitiveFindings.length > 0 && highRisk && postIntent !== "solicitation") return finish("manual_review", "高风险内容存在敏感发现且语义未确认，转人工复审");
 
   const rejectCandidate = assessment.suggestedAction === "reject" && (assessment.riskLevel === "high" || assessment.riskLevel === "critical" || assessment.riskLevel === "medium");
   if (rejectCandidate) {
-    add("reject.enabled", policy.autoRejectEnabled ? "pass" : "fail", policy.autoRejectEnabled ? "Automatic rejection is enabled." : "Automatic rejection is disabled.");
+    add("reject.enabled", policy.autoRejectEnabled ? "pass" : "fail", policy.autoRejectEnabled ? "自动拒绝已开启。" : "自动拒绝已关闭。");
     if (!policy.autoRejectEnabled) return finish("manual_review", "未启用自动拒绝，转人工复审");
     const confidencePass = assessment.confidence >= policy.autoRejectMinimumConfidence;
-    add("reject.confidence", confidencePass ? "pass" : "fail", confidencePass ? "Confidence meets the configured minimum." : "Confidence is below the configured minimum.");
+    add("reject.confidence", confidencePass ? "pass" : "fail", confidencePass ? "置信度达到配置下限。" : "置信度低于配置下限。");
     if (!confidencePass) return finish("manual_review", "AI 拒绝建议置信度不足，转人工复审");
       return finish("reject", assessment.rejectionReason?.trim() || assessment.reasons.find((reason) => reason.trim()) || "AI 建议拒绝；未提供参考拒绝理由。");
   }
@@ -99,9 +99,9 @@ export function evaluateAutoModerationDecision(input: {
   if (assessment.riskLevel !== "low") return finish("manual_review", "中高风险通过建议需人工复审");
 
   const approveThreshold = policy.autoApproveMinimumConfidence ?? policy.minimumConfidence;
-  add("approve.enabled", policy.autoApproveEnabled ? "pass" : "fail", policy.autoApproveEnabled ? "Automatic approval is enabled." : "Automatic approval is disabled.");
-  add("assessment.confidence", assessment.confidence >= approveThreshold ? "pass" : "fail", assessment.confidence >= approveThreshold ? "Confidence meets the configured minimum." : "Confidence is below the configured minimum.");
-  add("assessment.suggested_action", assessment.suggestedAction === "approve" ? "pass" : "fail", assessment.suggestedAction === "approve" ? "Assessment suggests approval." : "Assessment does not suggest approval.");
+  add("approve.enabled", policy.autoApproveEnabled ? "pass" : "fail", policy.autoApproveEnabled ? "自动通过已开启。" : "自动通过已关闭。");
+  add("assessment.confidence", assessment.confidence >= approveThreshold ? "pass" : "fail", assessment.confidence >= approveThreshold ? "置信度达到配置下限。" : "置信度低于配置下限。");
+  add("assessment.suggested_action", assessment.suggestedAction === "approve" ? "pass" : "fail", assessment.suggestedAction === "approve" ? "AI 建议通过。" : "AI 未建议通过。");
   if (!policy.autoApproveEnabled) return finish("manual_review", "未启用自动通过");
   if (assessment.suggestedAction !== "approve") return finish("manual_review", "AI 未建议通过");
   if (assessment.confidence < approveThreshold) return finish("manual_review", "AI 通过建议置信度不足");

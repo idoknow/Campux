@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+export * from "./ai-review-labels";
 export * from "./fonts";
 export * from "./post-colors";
 

@@ -312,6 +312,10 @@ describe("clampAiReviewConcurrency", () => {
   });
 });
 describe("global post review prompt", () => {
+  test("exempts verbatim excerpts from the Chinese-only output requirement", () => {
+    expect(postReviewSystemPrompt).toContain("sensitiveFindings.excerpt");
+    expect(postReviewSystemPrompt).toContain("原样摘抄");
+  });
   test("covers euphemism and context-sensitive risks while avoiding guesses", () => {
     expect(postReviewSystemPrompt).toContain("委婉表达");
     expect(postReviewSystemPrompt).toContain("上下文指代");
@@ -346,6 +350,12 @@ describe("parsePostReviewAssessment", () => {
     };
     expect(validatePostReviewEvidence("LiLeis is not an exact token", invalidAssessment)).toBeNull();
     expect(validatePostReviewEvidence("Mention LiLei here", invalidAssessment)).not.toBeNull();
+  });
+
+  test("accepts model output without rewrittenText after the prompt stopped requesting it", () => {
+    const parsed = parsePostReviewAssessment('{"riskLevel":"low","categories":["隐私"],"sensitiveFindings":[],"suggestedAction":"manual_review","reasons":["原因"],"confidence":0.5,"maskedText":null,"rejectionReason":null}');
+    expect(parsed?.rewrittenText).toBeNull();
+    expect(parsed?.maskedText).toBeNull();
   });
 
   test("accepts only a bounded advisory assessment", () => {
