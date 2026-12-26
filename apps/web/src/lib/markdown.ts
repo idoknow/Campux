@@ -10,17 +10,20 @@ const underlineExtension = {
       start(src: string) {
         return src.indexOf("++");
       },
-      tokenizer(this: unknown, src: string): Tokens.Generic | undefined {
+      tokenizer(this: { lexer: { inlineTokens(src: string): Tokens.Generic[] } }, src: string): Tokens.Generic | undefined {
         const match = src.match(/^\+\+(.+?)\+\+/);
         if (!match) return;
+        const text = match[1]?.trim() ?? "";
         return {
           type: "underline",
           raw: match[0],
-          text: match[1]?.trim() ?? "",
+          text,
+          tokens: this.lexer.inlineTokens(text),
         };
       },
-      renderer(token: Tokens.Generic) {
-        return `<u>${token.text}</u>`;
+      renderer(this: { parser: { parseInline(tokens: Tokens.Generic[]): string } }, token: Tokens.Generic) {
+        const tokens = Array.isArray(token.tokens) ? (token.tokens as Tokens.Generic[]) : [];
+        return `<u>${this.parser.parseInline(tokens)}</u>`;
       },
     },
   ],
@@ -28,19 +31,11 @@ const underlineExtension = {
 
 marked.use(underlineExtension);
 
-/** Override renderer to strip images, code blocks, and inline code. */
+/** Override renderer to strip images only; code blocks and inline code render as normal Markdown. */
 const safeRenderer = new marked.Renderer();
 safeRenderer.image = (token: Tokens.Image): string => {
   // Strip image, keep alt text only
   return token.text || "";
-};
-safeRenderer.code = (_token: Tokens.Code): string => {
-  // Strip code blocks entirely
-  return "";
-};
-safeRenderer.codespan = (token: Tokens.Codespan): string => {
-  // Strip inline code formatting, keep raw text
-  return token.text;
 };
 
 // DOMPurify 配置：只允许基本的文本格式化标签，禁止 script、事件处理器等

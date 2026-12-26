@@ -525,10 +525,10 @@ export function formatNewPostReviewNotification(
   const channelLabel = channel === "private" ? "对话投稿" : "网页投稿";
   const authorLine = anonymous
     ? `投稿人：匿名（QQ ${qqUin.toString()}）`
-    : `投稿人：${authorDisplay}（QQ ${qqUin.toString()}）`;
+    : `投稿人：${escapeCqCode(authorDisplay)}（QQ ${qqUin.toString()}）`;
 
   return [
-    `📮 ${tenantName} 新稿件`,
+    `📮 ${escapeCqCode(tenantName)} 新稿件`,
     `编号：#${displayId}`,
     authorLine,
     `来源：${channelLabel}`,
@@ -553,8 +553,8 @@ export function formatRecallRequestNotification(
   const prefix = stylishEnabled ? "↩️ " : "";
   return [
     `${prefix}稿件申请撤回：#${displayId}`,
-    `申请人：${authorName}（QQ ${qqUin.toString()}）`,
-    `理由：${reason}`,
+    `申请人：${escapeCqCode(authorName)}（QQ ${qqUin.toString()}）`,
+    `理由：${escapeCqCode(reason)}`,
     `同意撤回：#撤回通过 ${displayId}`,
     `拒绝撤回：#撤回拒绝 <理由> ${displayId}`,
     "同意后系统会把每个 QZone 发布目标设置为仅自己可见。",
@@ -1178,11 +1178,13 @@ function formatReviewQueueContent(text: string) {
   if (!normalized) {
     return "（无文字）";
   }
-  return normalized;
+  // 审核队列消息会直接发到 QQ 群或私聊，投稿正文里的 [CQ:...] 必须转义，
+  // 否则代码区内被放行的 CQ 码会被 OneBot 解析成真实消息段。
+  return escapeCqCode(normalized);
 }
 
 function formatReviewQueueLine(item: ReviewQueueItem, index: number, now: Date) {
-  const authorName = item.authorName || "未命名";
+  const authorName = escapeCqCode(item.authorName || "未命名");
   const imageLabel = item.imageCount > 0 ? `图 ${item.imageCount}` : "无图";
   const anonymousLabel = item.anonymous ? "匿名" : "实名";
   return `${index + 1}. #${item.displayId} 等待 ${formatReviewQueueDuration(item.createdAt, now)}｜${authorName}(${item.authorQqUin})｜${anonymousLabel}｜${imageLabel}｜${formatReviewQueueContent(item.text)}`;

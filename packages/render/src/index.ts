@@ -49,17 +49,20 @@ const underlineExtension = {
       start(src: string) {
         return src.indexOf("++");
       },
-      tokenizer(this: unknown, src: string): Tokens.Generic | undefined {
+      tokenizer(this: { lexer: { inlineTokens(src: string): Tokens.Generic[] } }, src: string): Tokens.Generic | undefined {
         const match = src.match(/^\+\+(.+?)\+\+/);
         if (!match) return;
+        const text = match[1]?.trim() ?? "";
         return {
           type: "underline",
           raw: match[0],
-          text: match[1]?.trim() ?? "",
+          text,
+          tokens: this.lexer.inlineTokens(text),
         };
       },
-      renderer(token: Tokens.Generic) {
-        return `<u>${token.text}</u>`;
+      renderer(this: { parser: { parseInline(tokens: Tokens.Generic[]): string } }, token: Tokens.Generic) {
+        const tokens = Array.isArray(token.tokens) ? (token.tokens as Tokens.Generic[]) : [];
+        return `<u>${this.parser.parseInline(tokens)}</u>`;
       },
     },
   ],
@@ -695,7 +698,7 @@ async function renderPostHtml(input: RenderPostCardInput) {
       <div style="margin-left: 32px; margin-top: 32px; flex: 1; min-width: 0;">
         ${tagsHtml ? `<div id="post-tags">${tagsHtml}</div>` : ""}
         <span id="nickname" style="color: ${textColor};">${escapeHtml(author)}</span>
-        <div id="content" style="color: ${textColor};">${renderMarkdown(input.text)}</div>
+        <div id="content" style="color: ${textColor};">${renderPostMarkdown(input.text)}</div>
       </div>
     </div>
   </div>
@@ -716,8 +719,13 @@ async function renderPostHtml(input: RenderPostCardInput) {
 </html>`;
 }
 
-function renderMarkdown(text: string): string {
-  return marked.parse(text, { gfm: true, breaks: true }) as string;
+/** 配图渲染把原始 HTML 当文本转义，并只保留图片 alt 文本，避免属性注入。 */
+const cardMarkdownRenderer = new marked.Renderer();
+cardMarkdownRenderer.html = ({ text }) => escapeHtml(text);
+cardMarkdownRenderer.image = (token) => escapeHtml(token.text || "");
+
+export function renderPostMarkdown(text: string): string {
+  return marked.parse(text, { gfm: true, breaks: true, renderer: cardMarkdownRenderer }) as string;
 }
 
 function normalizeDisplayHost(value: string | null | undefined) {

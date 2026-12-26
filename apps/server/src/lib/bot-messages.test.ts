@@ -15,6 +15,7 @@ import {
   formatPrivatePostDraftStarted,
   formatPublishSuccess,
   formatPublishRetryScheduled,
+  formatNewPostReviewNotification,
   formatRecallRequestNotification,
   formatRecallSuccess,
   formatRegisterAlready,
@@ -266,6 +267,34 @@ describe("review queue messages", () => {
 
   test("shows empty review queue", () => {
     expect(formatReviewQueue([], now)).toEqual(["当前没有待审核稿件"]);
+  });
+
+  test("escapes CQ codes in review queue content and author names", () => {
+    const lines = formatReviewQueue(
+      [item({ authorName: "[CQ:at,qq=all]", text: "```\n[CQ:at,qq=all]\n```" })],
+      now,
+    );
+
+    expect(lines[1]).toContain("&#91;CQ:at,qq=all&#93;");
+    expect(lines[1]).not.toContain("[CQ:at,qq=all]");
+  });
+
+  test("escapes CQ codes in review group and recall request notifications", () => {
+    const newPostLines = formatNewPostReviewNotification(
+      "[CQ:at,qq=all]",
+      1,
+      "[CQ:at,qq=all]",
+      false,
+      "10001",
+      "正文",
+      0,
+    );
+    expect(newPostLines.join("\n")).not.toContain("[CQ:at,qq=all]");
+    expect(newPostLines.join("\n")).toContain("&#91;CQ:at,qq=all&#93;");
+
+    const recall = formatRecallRequestNotification(1, "[CQ:at,qq=all]", "10001", "[CQ:at,qq=all]");
+    expect(recall).not.toContain("[CQ:at,qq=all]");
+    expect(recall).toContain("&#91;CQ:at,qq=all&#93;");
   });
 
   test("formats review queue summary without truncating post content", () => {
