@@ -525,10 +525,10 @@ export function formatNewPostReviewNotification(
   const channelLabel = channel === "private" ? "对话投稿" : "网页投稿";
   const authorLine = anonymous
     ? `投稿人：匿名（QQ ${qqUin.toString()}）`
-    : `投稿人：${authorDisplay}（QQ ${qqUin.toString()}）`;
+    : `投稿人：${escapeCqCode(authorDisplay)}（QQ ${qqUin.toString()}）`;
 
   return [
-    `📮 ${tenantName} 新稿件`,
+    `📮 ${escapeCqCode(tenantName)} 新稿件`,
     `编号：#${displayId}`,
     authorLine,
     `来源：${channelLabel}`,
@@ -553,8 +553,8 @@ export function formatRecallRequestNotification(
   const prefix = stylishEnabled ? "↩️ " : "";
   return [
     `${prefix}稿件申请撤回：#${displayId}`,
-    `申请人：${authorName}（QQ ${qqUin.toString()}）`,
-    `理由：${reason}`,
+    `申请人：${escapeCqCode(authorName)}（QQ ${qqUin.toString()}）`,
+    `理由：${escapeCqCode(reason)}`,
     `同意撤回：#撤回通过 ${displayId}`,
     `拒绝撤回：#撤回拒绝 <理由> ${displayId}`,
     "同意后系统会把每个 QZone 发布目标设置为仅自己可见。",

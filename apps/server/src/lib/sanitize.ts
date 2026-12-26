@@ -152,6 +152,7 @@ type MarkdownTokenLike = {
   raw?: unknown;
   text?: unknown;
   href?: unknown;
+  title?: unknown;
   tokens?: unknown;
   items?: unknown;
   header?: unknown;
@@ -177,6 +178,7 @@ function collectTokenText(value: unknown, parts: string[]): void {
     if (token.type === "link") {
       if (isExemptAutolink(token)) continue;
       if (typeof token.href === "string") parts.push(token.href);
+      if (typeof token.title === "string") parts.push(token.title);
       // 保留链接标签的方括号，避免 [CQ:...] 被拆掉括号后逃过 CQ 码检测
       const labelParts: string[] = [];
       collectTokenText(token.tokens, labelParts);
@@ -184,6 +186,7 @@ function collectTokenText(value: unknown, parts: string[]): void {
       continue;
     }
     if (typeof token.href === "string") parts.push(token.href);
+    if (typeof token.title === "string") parts.push(token.title);
     if (Array.isArray(token.tokens)) {
       collectTokenText(token.tokens, parts);
     } else if (typeof token.text === "string") {
@@ -361,13 +364,15 @@ export function sanitizeTextForStorage(text: string): string {
   });
 
   const transform = (segment: string) => segment
-    // 移除 HTML 标签
-    .replace(/<[a-z][\s\S]*?>/gi, "")
+    // 移除 HTML 标签（同时处理闭标签）
+    .replace(/<\/?[a-z][^>]*>/gi, "")
     // 转义 CQ 码
     .replace(/\[CQ:/gi, "&#91;CQ:")
     // 移除 javascript: 伪协议
     .replace(/javascript\s*:/gi, "");
 
+  // marked 的词法 token 按文档顺序给出 raw，且 raw 是输入文本中的连续切片；
+  // 这里按顺序定位代码区，只对代码区之外的片段做清理。
   let result = "";
   let cursor = 0;
   for (const raw of codeRaws) {

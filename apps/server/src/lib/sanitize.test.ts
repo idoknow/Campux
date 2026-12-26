@@ -60,6 +60,7 @@ describe("detectPostInjection only checks post text", () => {
     expect(detectPostInjection({ text: "普通文本 [CQ:at,qq=1]" }).detected).toBe(true);
     expect(detectPostInjection({ text: "[CQ:at,qq=all](https://example.test)" })).toMatchObject({ detected: true, type: "cq_code" });
     expect(detectPostInjection({ text: "[点我](https://example.com/url(x))" })).toMatchObject({ detected: true, type: "css_injection" });
+    expect(detectPostInjection({ text: "[x](https://ok.com \"javascript:alert(1)\")" }).detected).toBe(true);
   });
 
   test("is not bypassed by malformed Markdown constructs", () => {
@@ -78,6 +79,6 @@ describe("sanitizeTextForStorage", () => {
 
   test("still sanitizes text outside Markdown code", () => {
     expect(sanitizeTextForStorage("正文 <b>x</b> [CQ:at,qq=1] javascript:alert(1) `安全`"))
-      .toBe("正文 x</b> &#91;CQ:at,qq=1] alert(1) `安全`");
+      .toBe("正文 x &#91;CQ:at,qq=1] alert(1) `安全`");
   });
 });
