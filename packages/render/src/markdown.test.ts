@@ -23,3 +23,12 @@ test("underline extension escapes plain HTML inside underline", () => {
 
   expect(html).not.toContain("<img src=x");
 });
+
+test("card renderer escapes Markdown image alt text", () => {
+  for (const input of ["![`\" onerror=\"alert(1)`](x)", "++![`\" onerror=\"alert(1)`](x)++"]) {
+    const html = renderPostMarkdown(input);
+
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("onerror=\"");
+  }
+});

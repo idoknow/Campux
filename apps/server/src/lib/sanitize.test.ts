@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { postFontDefault } from "@campux/domain";
-import { detectPostInjection, validateBgColor, validateFont, validateTextColor } from "./sanitize";
+import { detectPostInjection, sanitizeTextForStorage, validateBgColor, validateFont, validateTextColor } from "./sanitize";
 
 describe("validateFont", () => {
   test("accepts empty and default font values", () => {
@@ -51,12 +51,15 @@ describe("detectPostInjection only checks post text", () => {
     expect(detectPostInjection({ text: "```html\n<script>alert(1)</script>\n```" })).toEqual({ detected: false });
     expect(detectPostInjection({ text: "~~~\n[CQ:at,qq=1]\n~~~" })).toEqual({ detected: false });
     expect(detectPostInjection({ text: "访问 <https://zhs.campux.top>" })).toEqual({ detected: false });
+    expect(detectPostInjection({ text: "访问 <https://example.com/url(x)> 和 <mailto:a@b.com>" })).toEqual({ detected: false });
   });
 
   test("still flags injection outside Markdown code regions", () => {
     expect(detectPostInjection({ text: "正文 <img src=x onerror=alert(1)>" }).detected).toBe(true);
     expect(detectPostInjection({ text: "[点我](javascript:alert(1))" }).detected).toBe(true);
     expect(detectPostInjection({ text: "普通文本 [CQ:at,qq=1]" }).detected).toBe(true);
+    expect(detectPostInjection({ text: "[CQ:at,qq=all](https://example.test)" })).toMatchObject({ detected: true, type: "cq_code" });
+    expect(detectPostInjection({ text: "[点我](https://example.com/url(x))" })).toMatchObject({ detected: true, type: "css_injection" });
   });
 
   test("is not bypassed by malformed Markdown constructs", () => {
@@ -64,5 +67,17 @@ describe("detectPostInjection only checks post text", () => {
     expect(detectPostInjection({ text: "`a\n\n<img src=x onerror=alert(1)>\n\nb`" }).detected).toBe(true);
     expect(detectPostInjection({ text: "\\`<img src=x onerror=alert(1)>\\`" }).detected).toBe(true);
     expect(detectPostInjection({ text: "<https://example.test/<script>alert(1)</script>" }).detected).toBe(true);
+  });
+});
+
+describe("sanitizeTextForStorage", () => {
+  test("preserves Markdown code contents", () => {
+    const text = "Use `<b>x</b>` here\n\n```\n[CQ:at,qq=1] javascript:alert(1)\n```";
+    expect(sanitizeTextForStorage(text)).toBe(text);
+  });
+
+  test("still sanitizes text outside Markdown code", () => {
+    expect(sanitizeTextForStorage("正文 <b>x</b> [CQ:at,qq=1] javascript:alert(1) `安全`"))
+      .toBe("正文 x</b> &#91;CQ:at,qq=1] alert(1) `安全`");
   });
 });

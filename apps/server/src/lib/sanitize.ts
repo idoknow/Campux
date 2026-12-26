@@ -149,6 +149,7 @@ export type InjectionResult = {
 
 type MarkdownTokenLike = {
   type?: unknown;
+  raw?: unknown;
   text?: unknown;
   href?: unknown;
   tokens?: unknown;
@@ -157,6 +158,15 @@ type MarkdownTokenLike = {
   rows?: unknown;
 };
 
+/** 受信任的 HTTP(S)/mailto 自动链接，包括其标签文本，可豁免注入检测。 */
+function isExemptAutolink(token: MarkdownTokenLike): boolean {
+  if (token.type !== "link" || typeof token.raw !== "string" || typeof token.href !== "string") return false;
+  if (!/^(?:https?:\/\/|mailto:)/i.test(token.href)) return false;
+  return /^<(?:https?:\/\/|mailto:)[^\s<>]+>$/i.test(token.raw)
+    || /^<[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+>$/i.test(token.raw)
+    || /^(?:https?:\/\/|mailto:)[^\s<>]+$/i.test(token.raw);
+}
+
 /** 递归收集 Markdown token 中代码区之外的文本与链接目标。 */
 function collectTokenText(value: unknown, parts: string[]): void {
   if (!Array.isArray(value)) return;
@@ -164,6 +174,15 @@ function collectTokenText(value: unknown, parts: string[]): void {
     if (!item || typeof item !== "object") continue;
     const token = item as MarkdownTokenLike;
     if (token.type === "code" || token.type === "codespan") continue;
+    if (token.type === "link") {
+      if (isExemptAutolink(token)) continue;
+      if (typeof token.href === "string") parts.push(token.href);
+      // 保留链接标签的方括号，避免 [CQ:...] 被拆掉括号后逃过 CQ 码检测
+      const labelParts: string[] = [];
+      collectTokenText(token.tokens, labelParts);
+      if (labelParts.length > 0) parts.push(`[${labelParts.join("")}]`);
+      continue;
+    }
     if (typeof token.href === "string") parts.push(token.href);
     if (Array.isArray(token.tokens)) {
       collectTokenText(token.tokens, parts);
@@ -331,15 +350,34 @@ export function sanitizeTextForDisplay(text: string): string {
  * - 保留 Markdown 代码块与内联代码（渲染层负责转义）
  * - 转义 CQ 码
  * - 移除 javascript: 伪协议
+ * 所有替换只在 Markdown 代码区之外进行，避免破坏代码示例。
  */
 export function sanitizeTextForStorage(text: string): string {
-  return text
+  const codeRaws: string[] = [];
+  marked.walkTokens(marked.lexer(text), (token) => {
+    if ((token.type === "code" || token.type === "codespan") && typeof token.raw === "string") {
+      codeRaws.push(token.raw);
+    }
+  });
+
+  const transform = (segment: string) => segment
     // 移除 HTML 标签
     .replace(/<[a-z][\s\S]*?>/gi, "")
     // 转义 CQ 码
     .replace(/\[CQ:/gi, "&#91;CQ:")
     // 移除 javascript: 伪协议
     .replace(/javascript\s*:/gi, "");
+
+  let result = "";
+  let cursor = 0;
+  for (const raw of codeRaws) {
+    if (!raw) continue;
+    const index = text.indexOf(raw, cursor);
+    if (index < 0) continue;
+    result += transform(text.slice(cursor, index)) + raw;
+    cursor = index + raw.length;
+  }
+  return result + transform(text.slice(cursor));
 }
 
 /**

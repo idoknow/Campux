@@ -719,9 +719,10 @@ async function renderPostHtml(input: RenderPostCardInput) {
 </html>`;
 }
 
-/** 配图渲染把原始 HTML 当文本转义，确保只接受由 Markdown 语法生成的安全标签。 */
+/** 配图渲染把原始 HTML 当文本转义，并只保留图片 alt 文本，避免属性注入。 */
 const cardMarkdownRenderer = new marked.Renderer();
 cardMarkdownRenderer.html = ({ text }) => escapeHtml(text);
+cardMarkdownRenderer.image = (token) => escapeHtml(token.text || "");
 
 export function renderPostMarkdown(text: string): string {
   return marked.parse(text, { gfm: true, breaks: true, renderer: cardMarkdownRenderer }) as string;

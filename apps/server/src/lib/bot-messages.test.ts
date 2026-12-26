@@ -268,6 +268,16 @@ describe("review queue messages", () => {
     expect(formatReviewQueue([], now)).toEqual(["当前没有待审核稿件"]);
   });
 
+  test("escapes CQ codes in review queue content and author names", () => {
+    const lines = formatReviewQueue(
+      [item({ authorName: "[CQ:at,qq=all]", text: "```\n[CQ:at,qq=all]\n```" })],
+      now,
+    );
+
+    expect(lines[1]).toContain("&#91;CQ:at,qq=all&#93;");
+    expect(lines[1]).not.toContain("[CQ:at,qq=all]");
+  });
+
   test("formats review queue summary without truncating post content", () => {
     const longText = "第一行很长很长很长很长很长很长很长很长很长很长，第二行也必须完整展示，不能被省略或截断。";
     const lines = formatReviewQueue([item({ text: longText })], now, 3);
