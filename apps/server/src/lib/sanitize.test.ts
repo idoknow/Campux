@@ -44,4 +44,18 @@ describe("detectPostInjection only checks post text", () => {
   test("still flags text injection", () => {
     expect(detectPostInjection({ text: "<script>alert(1)</script>" }).detected).toBe(true);
   });
+
+  test("allows Markdown inline code, code blocks and autolinks", () => {
+    expect(detectPostInjection({ text: "网页投稿：`zhs.campux.top`" })).toEqual({ detected: false });
+    expect(detectPostInjection({ text: "示例：`<div>hello</div>` 和 `url(x)`" })).toEqual({ detected: false });
+    expect(detectPostInjection({ text: "```html\n<script>alert(1)</script>\n```" })).toEqual({ detected: false });
+    expect(detectPostInjection({ text: "~~~\n[CQ:at,qq=1]\n~~~" })).toEqual({ detected: false });
+    expect(detectPostInjection({ text: "访问 <https://zhs.campux.top>" })).toEqual({ detected: false });
+  });
+
+  test("still flags injection outside Markdown code regions", () => {
+    expect(detectPostInjection({ text: "正文 <img src=x onerror=alert(1)>" }).detected).toBe(true);
+    expect(detectPostInjection({ text: "[点我](javascript:alert(1))" }).detected).toBe(true);
+    expect(detectPostInjection({ text: "普通文本 [CQ:at,qq=1]" }).detected).toBe(true);
+  });
 });

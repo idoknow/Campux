@@ -28,19 +28,11 @@ const underlineExtension = {
 
 marked.use(underlineExtension);
 
-/** Override renderer to strip images, code blocks, and inline code. */
+/** Override renderer to strip images only; code blocks and inline code render as normal Markdown. */
 const safeRenderer = new marked.Renderer();
 safeRenderer.image = (token: Tokens.Image): string => {
   // Strip image, keep alt text only
   return token.text || "";
-};
-safeRenderer.code = (_token: Tokens.Code): string => {
-  // Strip code blocks entirely
-  return "";
-};
-safeRenderer.codespan = (token: Tokens.Codespan): string => {
-  // Strip inline code formatting, keep raw text
-  return token.text;
 };
 
 // DOMPurify 配置：只允许基本的文本格式化标签，禁止 script、事件处理器等
