@@ -58,4 +58,11 @@ describe("detectPostInjection only checks post text", () => {
     expect(detectPostInjection({ text: "[点我](javascript:alert(1))" }).detected).toBe(true);
     expect(detectPostInjection({ text: "普通文本 [CQ:at,qq=1]" }).detected).toBe(true);
   });
+
+  test("is not bypassed by malformed Markdown constructs", () => {
+    expect(detectPostInjection({ text: "```\r\nsafe\r\n```\r\n<img src=x onerror=alert(1)>" }).detected).toBe(true);
+    expect(detectPostInjection({ text: "`a\n\n<img src=x onerror=alert(1)>\n\nb`" }).detected).toBe(true);
+    expect(detectPostInjection({ text: "\\`<img src=x onerror=alert(1)>\\`" }).detected).toBe(true);
+    expect(detectPostInjection({ text: "<https://example.test/<script>alert(1)</script>" }).detected).toBe(true);
+  });
 });

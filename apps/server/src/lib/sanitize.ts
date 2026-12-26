@@ -1,4 +1,5 @@
 import { URL } from "node:url";
+import { marked } from "marked";
 import { FONT_OPTIONS, isDefaultFont, isLegacyPostBgColor, isLegacyPostTextColor } from "@campux/domain";
 import { prisma } from "./prisma";
 
@@ -146,39 +147,47 @@ export type InjectionResult = {
   reason: string;
 } | { detected: false };
 
-/**
- * 去掉 Markdown 代码区（围栏代码块、行内代码）和自动链接，仅用于注入检测。
- * 这些内容只作为代码/链接文本展示，不会被当作 HTML、CSS 或脚本执行，
- * 因此不能因为它们触发封禁，否则正常使用 Markdown 会被误伤。
- */
-function stripMarkdownCodeRegions(text: string): string {
-  const lines = text.split("\n");
-  const kept: string[] = [];
-  let fence: { char: string; length: number } | null = null;
-  for (const line of lines) {
-    if (fence) {
-      const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
-      if (close?.[1] && close[1][0] === fence.char && close[1].length >= fence.length) {
-        fence = null;
-      }
-      continue;
+type MarkdownTokenLike = {
+  type?: unknown;
+  text?: unknown;
+  href?: unknown;
+  tokens?: unknown;
+  items?: unknown;
+  header?: unknown;
+  rows?: unknown;
+};
+
+/** 递归收集 Markdown token 中代码区之外的文本与链接目标。 */
+function collectTokenText(value: unknown, parts: string[]): void {
+  if (!Array.isArray(value)) return;
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const token = item as MarkdownTokenLike;
+    if (token.type === "code" || token.type === "codespan") continue;
+    if (typeof token.href === "string") parts.push(token.href);
+    if (Array.isArray(token.tokens)) {
+      collectTokenText(token.tokens, parts);
+    } else if (typeof token.text === "string") {
+      parts.push(token.text);
     }
-    const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
-    const marker = open?.[1];
-    if (marker) {
-      // CommonMark：反引号围栏的 info string 中不能再出现反引号
-      const rest = line.slice(open?.[0]?.length ?? 0);
-      if (!(marker.charAt(0) === "`" && rest.includes("`"))) {
-        fence = { char: marker.charAt(0), length: marker.length };
-        continue;
-      }
+    if (Array.isArray(token.items)) collectTokenText(token.items, parts);
+    if (Array.isArray(token.header)) collectTokenText(token.header, parts);
+    if (Array.isArray(token.rows)) {
+      for (const row of token.rows) collectTokenText(row, parts);
     }
-    kept.push(line);
   }
-  return kept
-    .join("\n")
-    .replace(/(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/g, " ")
-    .replace(/<(?:https?:\/\/|mailto:)[^>\s]+>/gi, " ");
+}
+
+/**
+ * 使用 marked 的词法分析取出代码区之外的可检查文本。
+ * 代码块与内联代码只会作为转义后的文本展示，不参与 HTML、CSS、CQ 码和 JS 协议检测；
+ * 原始 HTML、链接目标等非代码内容仍会被保留并检查。
+ * 直接复用渲染器同款解析器，避免自行扫描 Markdown 边界时与渲染结果不一致。
+ */
+function collectInspectableMarkdownText(text: string): string {
+  const parts: string[] = [];
+  collectTokenText(marked.lexer(text), parts);
+  return parts.join("\n");
 }
 
 /**
@@ -187,7 +196,7 @@ function stripMarkdownCodeRegions(text: string): string {
  * Markdown 代码区与自动链接会先被排除，避免正常 Markdown 内容被误判为注入。
  */
 export function detectTextInjection(text: string): InjectionResult {
-  const checked = stripMarkdownCodeRegions(text);
+  const checked = collectInspectableMarkdownText(text);
   if (HTML_TAG_RE.test(checked)) {
     return { detected: true, type: "html_tag", reason: "投稿内容包含 HTML 标签" };
   }
